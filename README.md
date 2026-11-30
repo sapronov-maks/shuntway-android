@@ -10,8 +10,10 @@ The interface is in Russian.
 
 ## Features
 
-- **Apps**: an exit per app (default, direct, block or a proxy). Mode "Whole phone" (with exceptions) or
-  "Selected apps only".
+- **Three modes**, as in the Windows version: **All via VPN** (the whole phone through the exit, no rules),
+  **All via VPN except…** (apps and sites from Rules go their own way), **All direct except…** (only apps and sites
+  from Rules go through the VPN).
+- **Apps**: an exit per app (default, direct, block or a proxy).
 - **Sites**: a domain (with subdomains), an IP address or a subnet goes through its own exit. A site rule wins over
   an app rule.
 - **Proxies**: groups, pasted as a list (`http://…`, `socks5://…`, `vless://…`, `login:password@ip:port`,

@@ -146,7 +146,7 @@ class TunnelService : VpnService() {
         labels = p.exits.map { it.label }
         active = true
         Status.write(this, Status.State.ON, p.warnings.joinToString("\n"))
-        val what = if (p.mode == Mode.ALL) "весь телефон" else "только выбранные"
+        val what = "«${p.mode.title}»"
         Journal.add(this, false, (if (first) "VPN включён: " else "Настройки VPN обновлены: ") + what +
             if (p.sites.isNotEmpty()) ", правил сайтов: ${p.sites.size}" else "")
         if (p.core.isNotEmpty()) Journal.add(this, false, "Xray запущен для VLESS: ${p.core.size}")

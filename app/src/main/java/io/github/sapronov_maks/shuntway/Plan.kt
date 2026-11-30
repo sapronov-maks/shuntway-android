@@ -77,7 +77,9 @@ class Plan private constructor(
 
             fun uid(pkg: String): Int? = runCatching { pm.getPackageUid(pkg, 0) }.getOrNull()
 
-            val siteRules = s.sites.mapNotNull { r -> targetExit(r.target, null)?.let { r.pattern to it } }
+            // «Всё через VPN» — без правил: ни сайтов, ни приложений.
+            val siteRules = if (!s.mode.rules) emptyList()
+                else s.sites.mapNotNull { r -> targetExit(r.target, null)?.let { r.pattern to it } }
             val hasSites = siteRules.isNotEmpty()
             val uids = mutableMapOf<Int, Int>()
             val allowed = mutableListOf<String>()
@@ -85,6 +87,7 @@ class Plan private constructor(
             val fallback: Int
 
             when (s.mode) {
+                Mode.ALL_VPN -> fallback = s.proxy(s.vpn)?.let(::exitOf) ?: DIRECT
                 Mode.ALL -> {
                     val vpn = s.proxy(s.vpn)?.let(::exitOf)
                     fallback = vpn ?: DIRECT
@@ -118,7 +121,7 @@ class Plan private constructor(
             // C проверяет: правило сайта → этот выход → вопрос «чьё соединение».
             val single = when {
                 // Весь телефон или с правилами сайтов: исключений по приложениям нет — всё в общий выход.
-                s.mode == Mode.ALL || hasSites || allowed.isEmpty() -> if (uids.isEmpty()) fallback else -1
+                s.mode.viaVpn || hasSites || allowed.isEmpty() -> if (uids.isEmpty()) fallback else -1
                 // Только выбранные (в VPN только они): у всех один и тот же выход.
                 else -> uids.values.toSet().singleOrNull()?.takeIf { it != BLOCK } ?: -1
             }

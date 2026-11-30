@@ -49,7 +49,7 @@ internal fun proxyDot(p: Proxy): Int = when {
 }
 
 internal fun MainActivity.targetLabel(t: Target): String = when (t) {
-    Target.Default -> if (settings.mode == Mode.ALL) "как все" else "не в VPN"
+    Target.Default -> if (settings.mode.viaVpn) "как все" else "не в VPN"
     Target.Direct -> "Напрямую"
     Target.Block -> "Блок"
     is Target.Via -> settings.proxy(t.proxyId)?.title ?: "удалён"
@@ -71,13 +71,13 @@ internal fun MainActivity.homeView(): View {
     // Выход или приложения не выбраны: VPN работает, но всё идёт напрямую — сказать под кнопкой.
     val directNote = when {
         !on -> null
-        s.mode == Mode.ALL && s.proxy(s.vpn) == null -> "Выход не выбран — пока всё идёт напрямую"
+        s.mode.viaVpn && s.proxy(s.vpn) == null -> "Выход не выбран — пока всё идёт напрямую"
         s.mode == Mode.SELECTED && s.sites.isEmpty() && s.apps.none { it.target is Target.Via || it.target == Target.Block } ->
             "Приложения не выбраны — пока всё идёт напрямую"
         else -> null
     }
     val ruleApps = s.apps.filter { it.target != Target.Default }
-    val mainExit = if (s.mode == Mode.ALL) s.proxy(s.vpn) else null
+    val mainExit = if (s.mode.viaVpn) s.proxy(s.vpn) else null
     val badExit = when {
         !on -> null
         mainExit != null && mainExit.title in failing -> mainExit.title
@@ -95,10 +95,11 @@ internal fun MainActivity.homeView(): View {
         }
         addView(hbox {
             addView(text(getString(R.string.app_name), 15f, C.MUTED, bold = true), lp(0, WRAP_CONTENT, 1f))
-            addView(text(
-                if (s.mode == Mode.ALL) "Весь телефон в VPN · исключений: ${ruleApps.size}"
-                else "Приложений в VPN: ${ruleApps.count { it.target != Target.Direct }}",
-                13f, C.MUTED))
+            addView(text(when (s.mode) {
+                Mode.ALL_VPN -> "Весь телефон в VPN"
+                Mode.ALL -> "Весь телефон в VPN · исключений: ${ruleApps.size}"
+                Mode.SELECTED -> "Приложений в VPN: ${ruleApps.count { it.target != Target.Direct }}"
+            }, 13f, C.MUTED))
         })
 
         // Кнопка и состояние
@@ -127,7 +128,7 @@ internal fun MainActivity.homeView(): View {
             val sub = when {
                 badExit != null -> "$badExit не отвечает.\nПриложения через него — без интернета, само ничего не переключается."
                 directNote != null -> directNote
-                on && s.mode == Mode.ALL -> "Весь телефон через ${mainExit?.title ?: "—"}"
+                on && s.mode.viaVpn -> "Весь телефон через ${mainExit?.title ?: "—"}"
                 on -> "Только выбранные приложения"
                 st.state == Status.State.ERROR -> st.text
                 else -> "Всё идёт напрямую"
@@ -146,7 +147,7 @@ internal fun MainActivity.homeView(): View {
                         minHeight = dp(44)
                         background = pressable(shape(C.WARN, 12), 12)
                         setOnClickListener {
-                            if (s.mode == Mode.ALL) exitPicker("Выход для всего телефона", s.vpn?.let { Target.Via(it) }, proxiesOnly = true) { t ->
+                            if (s.mode.viaVpn) exitPicker("Выход для всего телефона", s.vpn?.let { Target.Via(it) }, proxiesOnly = true) { t ->
                                 save(settings.copy(vpn = (t as Target.Via).proxyId)); render()
                             } else { rulesSites = false; open(MainActivity.Tab.RULES) }
                         }
@@ -155,10 +156,7 @@ internal fun MainActivity.homeView(): View {
             }
         })
 
-        addView(segmented(listOf("Весь телефон", "Только выбранные"), if (s.mode == Mode.ALL) 0 else 1) { i ->
-            save(settings.copy(mode = if (i == 0) Mode.ALL else Mode.SELECTED))
-            render()
-        })
+        addView(modePicker())
 
         if (s.proxies.isEmpty()) {
             addView(card {
@@ -170,7 +168,7 @@ internal fun MainActivity.homeView(): View {
                     addView(icon(R.drawable.ic_chevron, 0xFF6E747C.toInt(), 20))
                 })
             })
-        } else if (s.mode == Mode.ALL) {
+        } else if (s.mode.viaVpn) {
             addView(card {
                 addView(row({ exitPicker("Выход для всего телефона", s.vpn?.let { Target.Via(it) }, proxiesOnly = true) { t ->
                     save(settings.copy(vpn = (t as Target.Via).proxyId)); render()
@@ -191,9 +189,11 @@ internal fun MainActivity.homeView(): View {
             })
         }
 
-        // Правила по приложениям — кратко
+        // Правила по приложениям — кратко («Всё через VPN» — правила не действуют, но сохранены)
         val shown = if (s.mode == Mode.ALL) ruleApps else ruleApps.filter { it.target != Target.Direct }
-        addView(card {
+        if (!s.mode.rules) addView(text("В режиме «${s.mode.title}» правила приложений и сайтов не действуют — " +
+            "они сохранены и заработают в других режимах.", 12f, C.MUTED))
+        else addView(card {
             addView(row({ rulesSites = false; open(MainActivity.Tab.RULES) }) {
                 addView(vbox(6) {
                     addView(text(if (s.mode == Mode.ALL) "Исключения" else "Через VPN", 12f, C.MUTED))
@@ -212,9 +212,33 @@ internal fun MainActivity.homeView(): View {
 
         if (s.mode == Mode.SELECTED && s.sites.isEmpty() && directNote == null)
             addView(text("Остальные приложения идут напрямую, мимо VPN, — батарея на них не тратится.", 12f, C.MUTED))
-        if (s.sites.isNotEmpty())
+        if (s.sites.isNotEmpty() && s.mode.rules)
             addView(text("Есть правила сайтов — через VPN идёт весь телефон, «напрямую» делает само приложение.", 12f, C.MUTED))
         if (on && st.text.isNotEmpty()) addView(text(st.text, 12f, C.WARN_SOFT))
+    }
+}
+
+/** Выбор режима — три строки с пояснением (в три кнопки в ряд названия не помещаются). */
+private fun MainActivity.modePicker(): View = card {
+    Mode.entries.forEachIndexed { i, m ->
+        if (i > 0) addView(divider())
+        val on = settings.mode == m
+        addView(row({ if (!on) { save(settings.copy(mode = m)); render() } }) {
+            addView(FrameLayout(context).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setStroke(dp(2), if (on) C.ACCENT else C.RING_OFF)
+                }
+                if (on) addView(View(context).apply {
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(C.ACCENT) }
+                }, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.CENTER))
+            }, LinearLayout.LayoutParams(dp(20), dp(20)))
+            addView(vbox(2) {
+                addView(text(m.title, 15f, if (on) C.TEXT else C.CHIP_TEXT, bold = on))
+                addView(text(m.note, 12f, C.MUTED))
+            }, lp(0, WRAP_CONTENT, 1f))
+            contentDescription = "Режим: ${m.title}"
+        })
     }
 }
 
@@ -314,7 +338,7 @@ private fun MainActivity.proxyRows(group: Group, box: LinearLayout) = with(box) 
                             addView(hbox(8) {
                                 addView(text(p.title, 15f, bold = true, lines = 1))
                                 addView(pill(p.kind.typeName))
-                                if (s.mode == Mode.ALL && s.vpn == p.id) addView(pill("выход", C.OK_TEXT, C.OK_BG))
+                                if (s.mode.viaVpn && s.vpn == p.id) addView(pill("выход", C.OK_TEXT, C.OK_BG))
                                 if (!p.udp) addView(pill("без UDP", C.WARN, 0xFF2A2213.toInt()))
                             })
                             addView(text(if (p.id in checking) "проверка…" else proxyLine(p), 12f, C.MUTED, mono = true, lines = 1))
@@ -435,11 +459,12 @@ private fun MainActivity.appsBlock(box: LinearLayout) = with(box) {
         override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         override fun afterTextChanged(e: Editable?) { appsQuery = e.toString(); fill() }
     })
-    addView(text(
-        if (s.mode == Mode.ALL) "Остальные приложения — через ${s.proxy(s.vpn)?.title ?: "выход VPN"} (режим «Весь телефон»). " +
+    addView(text(when (s.mode) {
+        Mode.ALL_VPN -> "Режим «${s.mode.title}»: правила сейчас не действуют — весь телефон идёт через выход VPN."
+        Mode.ALL -> "Остальные приложения — через ${s.proxy(s.vpn)?.title ?: "выход VPN"} (режим «${s.mode.title}»). " +
             "Правило сайта главнее правила приложения."
-        else "Режим «Только выбранные»: в VPN только приложения с прокси. Правило сайта главнее правила приложения.",
-        12f, C.MUTED))
+        Mode.SELECTED -> "Режим «${s.mode.title}»: в VPN только приложения с прокси. Правило сайта главнее правила приложения."
+    }, 12f, if (s.mode.rules) C.MUTED else C.WARN_SOFT))
 }
 
 private fun MainActivity.appExit(pkg: String, label: String) {

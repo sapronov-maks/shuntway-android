@@ -101,8 +101,8 @@ internal fun MainActivity.exitPicker(title: String, current: Target?, withDefaul
         val q = query.trim().lowercase()
         if (!proxiesOnly && q.isEmpty()) {
             if (withDefault) add(option("По умолчанию",
-                if (settings.mode == Mode.ALL) "как весь телефон — ${settings.proxy(settings.vpn)?.title ?: "выход VPN"}"
-                else "не в VPN (режим «Только выбранные»)", false, current == Target.Default) { pick(Target.Default) })
+                if (settings.mode.viaVpn) "как весь телефон — ${settings.proxy(settings.vpn)?.title ?: "выход VPN"}"
+                else "не в VPN (режим «${Mode.SELECTED.title}»)", false, current == Target.Default) { pick(Target.Default) })
             add(option("Напрямую", "мимо прокси", false, current == Target.Direct) { pick(Target.Direct) })
             add(option("Блок", "без интернета", false, current == Target.Block) { pick(Target.Block) })
         }
@@ -181,7 +181,7 @@ private const val PICKER_LIMIT = 150
  */
 internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
     var dialog: android.app.Dialog? = null
-    val whole = settings.mode == Mode.ALL && settings.vpn == p.id
+    val whole = settings.mode.viaVpn && settings.vpn == p.id
     val apps = settings.apps.filter { (it.target as? Target.Via)?.proxyId == p.id }
     fun act(title: String, note: String, accent: Boolean, action: () -> Unit) = hbox(12) {
         pad(14, 8)
@@ -203,7 +203,7 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
             background = shape(C.BG, 14, C.BORDER)
             clipToOutline = true
             addView(act(if (whole) "Весь телефон — уже через него" else "Весь телефон через него",
-                if (whole) "" else "Режим «Весь телефон», VPN включится сам", !whole) { useForPhone(p) })
+                if (whole) "" else "Выход для всего телефона, VPN включится сам", !whole) { useForPhone(p) })
             addView(divider())
             addView(act("Одно приложение через него",
                 if (apps.isEmpty()) "Выбрать приложение — остальные как сейчас"
@@ -219,7 +219,8 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
 
 /** Весь телефон через прокси и включить VPN (если выключен). */
 internal fun MainActivity.useForPhone(p: Proxy) {
-    save(settings.copy(mode = Mode.ALL, vpn = p.id))
+    // Из «Всё напрямую, кроме…» — в «Всё через VPN, кроме…» (правила сохраняются); иначе режим не трогаем.
+    save(settings.copy(mode = if (settings.mode == Mode.SELECTED) Mode.ALL else settings.mode, vpn = p.id))
     if (!vpnOn()) startVpn()
     toast("Весь телефон через ${p.title}")
     open(MainActivity.Tab.HOME)
