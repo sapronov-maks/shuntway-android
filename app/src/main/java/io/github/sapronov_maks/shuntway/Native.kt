@@ -1,0 +1,47 @@
+package io.github.sapronov_maks.shuntway
+
+/*
+ * Мост к пересылке на C (native/hev-socks5-tunnel, файлы sw-*.c и hev-jni.c).
+ * Библиотека грузится только в процессе службы VPN (":vpn") — окно её не трогает.
+ */
+object Native {
+    init {
+        System.loadLibrary("hev-socks5-tunnel")
+    }
+
+    /** Вид выхода — как SwExitType в sw-exits.h. */
+    const val EXIT_BLOCK = 0
+    const val EXIT_SOCKS5 = 1
+    const val EXIT_HTTP = 2
+
+    @JvmStatic external fun start(config: String, tunFd: Int): Boolean
+    @JvmStatic external fun stop(): Boolean
+    @JvmStatic external fun isRunning(): Boolean
+
+    /** tx пакеты, tx байты, rx пакеты, rx байты. */
+    @JvmStatic external fun stats(): LongArray
+
+    /** Таблица выходов и правила — только при остановленном туннеле. */
+    @JvmStatic external fun clearExits()
+    @JvmStatic external fun setExit(id: Int, type: Int, addr: String?, port: Int, user: String?, pass: String?): Boolean
+
+    /** Всё без правила сайта — в один выход: Android о владельце соединения не спрашиваем. -1 — спрашивать. */
+    @JvmStatic external fun setSingle(id: Int)
+
+    /** Нужен выход «напрямую» внутри туннеля (номер [Plan.DIRECT]). */
+    @JvmStatic external fun setDirect(on: Boolean)
+
+    /** Правило сайта: домен (с поддоменами) или IP / подсеть → выход (-1 — блок). */
+    @JvmStatic external fun addSite(pattern: String, id: Int): Boolean
+
+    /** Экран «Соединения» открыт: каждое соединение — через [route] (для списка). */
+    @JvmStatic external fun setWatch(on: Boolean)
+
+    /** Неудачи подряд по каждому выходу (сбрасываются успешным подключением). */
+    @JvmStatic external fun fails(): IntArray
+
+    /** Из C (поток «sw-route»). site — выход по правилу сайта, -2 — правила нет. */
+    @JvmStatic
+    fun route(proto: Int, src: ByteArray, srcPort: Int, dst: ByteArray, dstPort: Int, host: String?, site: Int): Int =
+        Router.route(proto, src, srcPort, dst, dstPort, host, site)
+}

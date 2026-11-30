@@ -1,0 +1,491 @@
+/*
+ ============================================================================
+ Name        : sw-exits.c
+ Description : shuntway: таблица выходов, правила сайтов и выбор выхода.
+
+ Порядок выбора: правило сайта (домен или IP) → один выход на всех
+ (setSingle) → приложение-владелец (вопрос в Java).
+
+ Вопрос «чьё соединение» задаётся Android из Java (getConnectionOwnerUid).
+ Сессии туннеля — лёгкие задачи на своих маленьких стеках: Java на них
+ вызывать нельзя (ART проверяет стек потока). Поэтому вопрос уходит в
+ отдельный обычный поток «sw-route» через пару сокетов: задача пишет
+ указатель на запрос и спит, пока поток не ответит. Поток ждёт в read —
+ без запросов процессор не тратит.
+ ============================================================================
+ */
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
+#include <hev-task.h>
+#include <hev-task-io.h>
+#include <hev-task-mutex.h>
+
+#include "hev-logger.h"
+
+#include "sw-exits.h"
+
+typedef struct _XaRouteReq SwRouteReq;
+typedef struct _XaSite SwSite;
+
+struct _XaRouteReq
+{
+    int proto;
+    const struct sockaddr *src;
+    const struct sockaddr *dst;
+    const char *host;
+    int site;
+    int id;
+};
+
+struct _XaSite
+{
+    char *domain; /* NULL — правило по IP */
+    size_t dlen;
+    int family;
+    uint8_t net[16];
+    int bits;
+    int exit_id;
+};
+
+static SwExit exits[SW_MAX_EXITS];
+static volatile int fails[SW_MAX_EXITS];
+static SwSite sites[SW_MAX_SITES];
+static int n_sites;
+static int single = -1;
+static int direct_wanted;
+static volatile int watch;
+static SwRouteFunc route_func;
+
+/* fds[0] — сторона задач (неблокирующая), fds[1] — сторона потока. */
+static int route_fds[2] = { -1, -1 };
+static pthread_once_t route_once = PTHREAD_ONCE_INIT;
+static HevTaskMutex route_mutex;
+static int route_mutex_ready;
+
+static void
+exit_free (SwExit *e)
+{
+    free ((void *)e->srv.user);
+    free ((void *)e->srv.pass);
+    memset (e, 0, sizeof (*e));
+}
+
+void
+sw_exits_clear (void)
+{
+    int i;
+
+    for (i = 0; i < SW_MAX_EXITS; i++)
+        exit_free (&exits[i]);
+    for (i = 0; i < n_sites; i++)
+        free (sites[i].domain);
+    memset (sites, 0, sizeof (sites));
+    n_sites = 0;
+    single = -1;
+    direct_wanted = 0;
+    memset ((void *)fails, 0, sizeof (fails));
+}
+
+int
+sw_exits_set (int id, int type, const char *addr, int port, const char *user,
+              const char *pass)
+{
+    SwExit *e;
+
+    if (id < 0 || id >= SW_EXIT_DIRECT_ID)
+        return -1;
+    if (type != SW_EXIT_SOCKS5 && type != SW_EXIT_HTTP && type != SW_EXIT_BLOCK)
+        return -1;
+
+    e = &exits[id];
+    exit_free (e);
+    e->type = type;
+    if (type == SW_EXIT_BLOCK)
+        return 0;
+
+    if (!addr || !addr[0] || port <= 0 || port > 65535)
+        return -1;
+    strncpy (e->srv.addr, addr, sizeof (e->srv.addr) - 1);
+    e->srv.port = port;
+
+    /* Логин без пароля (или наоборот) не бывает — тогда без авторизации. */
+    if (user && user[0] && pass) {
+        e->srv.user = strdup (user);
+        e->srv.pass = strdup (pass);
+        if (!e->srv.user || !e->srv.pass) {
+            exit_free (e);
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+void
+sw_exits_set_single (int id)
+{
+    single = id;
+}
+
+void
+sw_exits_set_direct_wanted (int on)
+{
+    direct_wanted = on;
+}
+
+int
+sw_exits_direct_wanted (void)
+{
+    return direct_wanted;
+}
+
+void
+sw_exits_set_direct (int port, const char *user, const char *pass)
+{
+    SwExit *e = &exits[SW_EXIT_DIRECT_ID];
+
+    exit_free (e);
+    e->type = SW_EXIT_SOCKS5;
+    strcpy (e->srv.addr, "127.0.0.1");
+    e->srv.port = port;
+    e->srv.user = strdup (user);
+    e->srv.pass = strdup (pass);
+}
+
+void
+sw_exits_set_watch (int on)
+{
+    watch = on;
+}
+
+/* «a.b.c.d/n», «x::/n» или адрес без маски. */
+static int
+parse_net (const char *p, SwSite *s)
+{
+    char buf[64];
+    char *slash;
+    int max;
+
+    if (strlen (p) >= sizeof (buf))
+        return -1;
+    strcpy (buf, p);
+    slash = strchr (buf, '/');
+    if (slash)
+        *slash = '\0';
+
+    if (inet_pton (AF_INET, buf, s->net) == 1) {
+        s->family = AF_INET;
+        max = 32;
+    } else if (inet_pton (AF_INET6, buf, s->net) == 1) {
+        s->family = AF_INET6;
+        max = 128;
+    } else {
+        return -1;
+    }
+
+    s->bits = max;
+    if (slash) {
+        char *end;
+        long b = strtol (slash + 1, &end, 10);
+        if (*end || b < 0 || b > max)
+            return -1;
+        s->bits = b;
+    }
+    return 0;
+}
+
+int
+sw_sites_add (const char *pattern, int exit_id)
+{
+    SwSite *s;
+    size_t i, len;
+
+    if (!pattern || !pattern[0] || n_sites >= SW_MAX_SITES)
+        return -1;
+    if (exit_id != -1 && (exit_id < 0 || exit_id >= SW_MAX_EXITS))
+        return -1;
+
+    s = &sites[n_sites];
+    memset (s, 0, sizeof (*s));
+    s->exit_id = exit_id;
+
+    if (parse_net (pattern, s) == 0) {
+        n_sites++;
+        return 0;
+    }
+
+    len = strlen (pattern);
+    s->domain = malloc (len + 1);
+    if (!s->domain)
+        return -1;
+    for (i = 0; i < len; i++)
+        s->domain[i] = tolower ((unsigned char)pattern[i]);
+    s->domain[len] = '\0';
+    s->dlen = len;
+    n_sites++;
+    return 0;
+}
+
+/* host — сам домен или его поддомен (граница — точка). */
+static int
+domain_match (const SwSite *s, const char *host, size_t hlen)
+{
+    const char *tail;
+
+    if (hlen < s->dlen)
+        return 0;
+    tail = host + hlen - s->dlen;
+    if (strncasecmp (tail, s->domain, s->dlen) != 0)
+        return 0;
+    return hlen == s->dlen || tail[-1] == '.';
+}
+
+static int
+net_match (const SwSite *s, const struct sockaddr *sa)
+{
+    const uint8_t *ip;
+    int full, rest;
+
+    if (sa->sa_family != s->family)
+        return 0;
+    if (sa->sa_family == AF_INET)
+        ip = (const uint8_t *)&((const struct sockaddr_in *)sa)->sin_addr;
+    else
+        ip = (const uint8_t *)&((const struct sockaddr_in6 *)sa)->sin6_addr;
+
+    full = s->bits / 8;
+    rest = s->bits % 8;
+    if (memcmp (ip, s->net, full) != 0)
+        return 0;
+    if (rest) {
+        uint8_t mask = (uint8_t)(0xff << (8 - rest));
+        if ((ip[full] & mask) != (s->net[full] & mask))
+            return 0;
+    }
+    return 1;
+}
+
+/* Выход по правилу сайта или -2 (правила нет). Домен — только по имени,
+ * IP — только для соединений без имени (подменный адрес DNS — не настоящий). */
+static int
+site_route (const struct sockaddr *dst, const char *host)
+{
+    size_t hlen = host ? strlen (host) : 0;
+    int i;
+
+    for (i = 0; i < n_sites; i++) {
+        const SwSite *s = &sites[i];
+
+        if (s->domain) {
+            if (host && domain_match (s, host, hlen))
+                return s->exit_id;
+        } else if (!host && net_match (s, dst)) {
+            return s->exit_id;
+        }
+    }
+    return -2;
+}
+
+static ssize_t
+full_io (int fd, void *buf, size_t len, int wr)
+{
+    size_t done = 0;
+
+    while (done < len) {
+        ssize_t s = wr ? write (fd, (char *)buf + done, len - done)
+                       : read (fd, (char *)buf + done, len - done);
+        if (s > 0) {
+            done += s;
+            continue;
+        }
+        if (s < 0 && errno == EINTR)
+            continue;
+        return -1;
+    }
+    return done;
+}
+
+static void *
+route_thread (void *data)
+{
+    for (;;) {
+        SwRouteReq *req;
+
+        if (full_io (route_fds[1], &req, sizeof (req), 0) < 0)
+            break;
+        req->id = route_func ? route_func (req->proto, req->src, req->dst,
+                                           req->host, req->site)
+                             : -1;
+        if (full_io (route_fds[1], &req, sizeof (req), 1) < 0)
+            break;
+    }
+    return NULL;
+}
+
+static void
+route_init (void)
+{
+    pthread_attr_t attr;
+    pthread_t thread;
+    int fds[2];
+
+    if (socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) < 0)
+        return;
+    if (fcntl (fds[0], F_SETFL, fcntl (fds[0], F_GETFL) | O_NONBLOCK) < 0)
+        goto close;
+
+    route_fds[0] = fds[0];
+    route_fds[1] = fds[1];
+
+    pthread_attr_init (&attr);
+    pthread_attr_setdetachstate (&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create (&thread, &attr, route_thread, NULL) != 0) {
+        pthread_attr_destroy (&attr);
+        route_fds[0] = route_fds[1] = -1;
+        goto close;
+    }
+    pthread_attr_destroy (&attr);
+    return;
+
+close:
+    close (fds[0]);
+    close (fds[1]);
+}
+
+void
+sw_exits_set_route_func (SwRouteFunc func)
+{
+    route_func = func;
+    /* Поток живёт всё время процесса службы VPN; без запросов спит в read. */
+    pthread_once (&route_once, route_init);
+}
+
+/* Из задачи сессии: спросить поток и ждать ответа, не блокируя туннель. */
+static int
+route_ask (int proto, const struct sockaddr *src, const struct sockaddr *dst,
+           const char *host, int site)
+{
+    HevTask *task = hev_task_self ();
+    SwRouteReq req = { proto, src, dst, host, site, -1 };
+    SwRouteReq *ptr = &req;
+    size_t done;
+    int fd = route_fds[0];
+
+    if (fd < 0)
+        return site >= -1 ? site : -1;
+
+    if (!route_mutex_ready) {
+        hev_task_mutex_init (&route_mutex);
+        route_mutex_ready = 1;
+    }
+
+    /* По одному запросу: ответ на сокете — ровно этой задаче. */
+    hev_task_mutex_lock (&route_mutex);
+    if (hev_task_add_fd (task, fd, POLLIN | POLLOUT) < 0) {
+        hev_task_mutex_unlock (&route_mutex);
+        return -1;
+    }
+
+    /*
+     * Ответа ждём без срока: поток отвечает всегда (Java-код короткий), а
+     * бросить ожидание нельзя — поток запишет в req на стеке этой задачи.
+     */
+    for (done = 0; done < sizeof (ptr);) {
+        ssize_t s = write (fd, (char *)&ptr + done, sizeof (ptr) - done);
+        if (s > 0)
+            done += s;
+        else if (s < 0 && errno == EAGAIN)
+            hev_task_yield (HEV_TASK_WAITIO);
+        else if (!(s < 0 && errno == EINTR))
+            goto broken;
+    }
+    for (done = 0; done < sizeof (ptr);) {
+        ssize_t s = read (fd, (char *)&ptr + done, sizeof (ptr) - done);
+        if (s > 0)
+            done += s;
+        else if (s < 0 && errno == EAGAIN)
+            hev_task_yield (HEV_TASK_WAITIO);
+        else if (!(s < 0 && errno == EINTR))
+            goto broken;
+    }
+
+    hev_task_del_fd (task, fd);
+    hev_task_mutex_unlock (&route_mutex);
+    return req.id;
+
+broken:
+    /* Сокет сломан — потока больше нет, дальше всё в блок. */
+    LOG_E ("sw route channel broken");
+    hev_task_del_fd (task, fd);
+    route_fds[0] = -1;
+    hev_task_mutex_unlock (&route_mutex);
+    return -1;
+}
+
+void
+sw_exits_report (const SwExit *exit, int ok)
+{
+    int id = exit - exits;
+
+    if (id < 0 || id >= SW_MAX_EXITS)
+        return;
+    if (ok)
+        fails[id] = 0;
+    else if (fails[id] < 1000000)
+        fails[id]++;
+}
+
+void
+sw_exits_fails (int *out, int n)
+{
+    int i;
+
+    for (i = 0; i < n && i < SW_MAX_EXITS; i++)
+        out[i] = fails[i];
+}
+
+const SwExit *
+sw_exits_route (int proto, const struct sockaddr *src,
+                const struct sockaddr *dst, const char *host)
+{
+    int site, id;
+    SwExit *e;
+
+    /* Служебный адрес DNS туннеля: кроме UDP 53 (его отвечает сам туннель) —
+     * сразу отказ. Иначе «Частный DNS» Android (TCP 853) ждёт по 10 с. */
+    if (dst->sa_family == AF_INET &&
+        ((const struct sockaddr_in *)dst)->sin_addr.s_addr ==
+            (in_addr_t)hev_config_get_mapdns_address ())
+        return NULL;
+
+    site = n_sites ? site_route (dst, host) : -2;
+
+    if (watch)
+        id = route_ask (proto, src, dst, host, site);
+    else if (site != -2)
+        id = site;
+    else if (single >= 0)
+        id = single;
+    else
+        id = route_ask (proto, src, dst, host, site);
+
+    if (id < 0 || id >= SW_MAX_EXITS)
+        return NULL;
+
+    e = &exits[id];
+    if (e->type == SW_EXIT_BLOCK || !e->srv.addr[0])
+        return NULL;
+
+    return e;
+}

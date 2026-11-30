@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Shuntway</string>
+    <string name="channel_vpn">VPN</string>
+    <string name="vpn_on">VPN включён</string>
+    <string name="vpn_off">VPN выключен</string>
+    <string name="vpn_error">Ошибка</string>
+    <string name="btn_on">Включить</string>
+    <string name="btn_off">Выключить</string>
+    <string name="bad_json">Ошибка в настройках: %1$s</string>
+</resources>

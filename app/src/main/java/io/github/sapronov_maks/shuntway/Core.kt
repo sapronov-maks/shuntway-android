@@ -1,0 +1,137 @@
+package io.github.sapronov_maks.shuntway
+
+import android.content.Context
+import libv2ray.CoreCallbackHandler
+import libv2ray.CoreController
+import libv2ray.Libv2ray
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.ServerSocket
+import java.security.SecureRandom
+
+/**
+ * Xray — только для VLESS и т.п. Работает внутри процесса VPN без своего перехвата (tunFd = 0):
+ * на каждый такой выход — вход SOCKS5 на 127.0.0.1 с логином и паролем (чужие приложения
+ * не подключатся), пересылка на C ходит в него как в обычный SOCKS5. Запускается, только если
+ * хотя бы одно правило ведёт в такой выход; выключили VPN — Xray остановлен.
+ * Исходящие соединения Xray — мимо VPN (своё приложение исключено из VPN).
+ */
+object Core {
+    /** Вход Xray для одного выхода. */
+    data class Inbound(val proxy: Proxy, val port: Int, val user: String, val pass: String)
+
+    private var controller: CoreController? = null
+    private var inited = false
+
+    val running: Boolean get() = controller?.isRunning == true
+
+    fun version(): String = runCatching { Libv2ray.checkVersionX() }.getOrDefault("")
+
+    private fun init(ctx: Context) {
+        if (inited) return
+        // Гео-базы не нужны (правила — в пересылке на C): папка только для служебных файлов Xray.
+        Libv2ray.initCoreEnv(ctx.filesDir.absolutePath, "")
+        inited = true
+    }
+
+    /** Входы на свободных портах для выходов VLESS. */
+    fun allocate(proxies: List<Proxy>): List<Inbound> {
+        val rnd = SecureRandom()
+        fun token() = ByteArray(12).also(rnd::nextBytes).joinToString("") { "%02x".format(it) }
+        return proxies.map { p ->
+            val port = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
+            Inbound(p, port, token(), token())
+        }
+    }
+
+    fun start(ctx: Context, inbounds: List<Inbound>): String? {
+        stop()
+        if (inbounds.isEmpty()) return null
+        return try {
+            controller = launch(ctx, config(inbounds))
+            null
+        } catch (e: Exception) {
+            "Xray не запустился: ${e.message}"
+        }
+    }
+
+    /** Отдельный экземпляр Xray (своя служба VPN или проверка в `:check`); остановить — `stopLoop()`. */
+    @Synchronized
+    fun launch(ctx: Context, config: JSONObject): CoreController {
+        init(ctx)
+        val c = Libv2ray.newCoreController(object : CoreCallbackHandler {
+            override fun startup(): Long = 0
+            override fun shutdown(): Long = 0
+            override fun onEmitStatus(p0: Long, p1: String?): Long = 0
+        })
+        c.startLoop(config.toString(), 0)
+        return c
+    }
+
+    fun stop() {
+        val c = controller ?: return
+        controller = null
+        runCatching { c.stopLoop() }
+    }
+
+    fun config(inbounds: List<Inbound>): JSONObject {
+        val ins = JSONArray()
+        val outs = JSONArray()
+        val rules = JSONArray()
+        inbounds.forEachIndexed { i, b ->
+            ins.put(JSONObject().apply {
+                put("tag", "in$i")
+                put("listen", "127.0.0.1")
+                put("port", b.port)
+                put("protocol", "socks")
+                put("settings", JSONObject().put("auth", "password").put("udp", true)
+                    .put("accounts", JSONArray().put(JSONObject().put("user", b.user).put("pass", b.pass))))
+            })
+            outs.put(outbound("out$i", b.proxy.kind))
+            rules.put(JSONObject().put("type", "field").put("inboundTag", JSONArray().put("in$i")).put("outboundTag", "out$i"))
+        }
+        outs.put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
+        return JSONObject().apply {
+            put("log", JSONObject().put("loglevel", "warning"))
+            put("inbounds", ins)
+            put("outbounds", outs)
+            put("routing", JSONObject().put("domainStrategy", "AsIs").put("rules", rules))
+        }
+    }
+
+
+    /** Выход VLESS — как `vless_outbound` в xray-desk (`xrayconf.rs`). */
+    private fun outbound(tag: String, k: ProxyKind): JSONObject {
+        val v = (k as ProxyKind.VlessKind).v
+        val network = v.network.ifEmpty { "tcp" }
+        val user = JSONObject().put("id", v.id).put("encryption", "none")
+        if (v.flow.isNotEmpty()) user.put("flow", v.flow)
+        val stream = JSONObject().put("network", network).put("security", v.security.ifEmpty { "none" })
+        when (v.security) {
+            "reality" -> stream.put("realitySettings", JSONObject().put("serverName", v.sni)
+                .put("fingerprint", v.fingerprint.ifEmpty { "chrome" }).put("publicKey", v.publicKey)
+                .put("shortId", v.shortId).put("spiderX", v.spiderX))
+            "tls" -> stream.put("tlsSettings", JSONObject().put("serverName", v.sni).apply {
+                if (v.fingerprint.isNotEmpty()) put("fingerprint", v.fingerprint)
+                if (v.alpn.isNotEmpty()) put("alpn", JSONArray(v.alpn.split(',')))
+            })
+        }
+        when (network) {
+            "xhttp" -> stream.put("xhttpSettings", JSONObject().put("path", v.path.ifEmpty { "/" }).apply {
+                if (v.host.isNotEmpty()) put("host", v.host)
+                if (v.mode.isNotEmpty()) put("mode", v.mode)
+                // Как в ссылке: XMUX и прочее — из extra, путь, host и режим — снаружи.
+                if (v.extra.isNotEmpty()) put("extra", JSONObject(v.extra))
+            })
+            "ws" -> stream.put("wsSettings", JSONObject().put("path", v.path).put("host", v.host))
+            "grpc" -> stream.put("grpcSettings", JSONObject().put("serviceName", v.path))
+        }
+        return JSONObject().apply {
+            put("tag", tag)
+            put("protocol", "vless")
+            put("settings", JSONObject().put("vnext", JSONArray().put(JSONObject().put("address", v.address)
+                .put("port", v.port).put("users", JSONArray().put(user)))))
+            put("streamSettings", stream)
+        }
+    }
+}

@@ -1,0 +1,236 @@
+package io.github.sapronov_maks.shuntway
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.drawable.ColorDrawable
+import android.net.VpnService
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.WindowInsets
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.Toast
+
+/**
+ * Единственное окно: пять разделов внизу (Главная, Прокси, Правила, Соединения, Настройки),
+ * формы — поверх раздела или выдвижными панелями. Пока окно закрыто, его процесс не нужен.
+ */
+class MainActivity : Activity() {
+    enum class Tab(val title: String, val icon: Int) {
+        HOME("Главная", R.drawable.ic_power),
+        PROXIES("Прокси", R.drawable.ic_server),
+        RULES("Правила", R.drawable.ic_grid),
+        CONNECTIONS("Соединения", R.drawable.ic_activity),
+        SETTINGS("Настройки", R.drawable.ic_sliders),
+    }
+
+    internal lateinit var settings: Settings
+    internal var tab = Tab.HOME
+    internal val ui = Handler(Looper.getMainLooper())
+    internal lateinit var control: Control
+    /** Открытая поверх раздела форма (изменить прокси, журнал); null — раздел. */
+    internal var form: (() -> View)? = null
+
+    // Состояние разделов (не теряется при перерисовке).
+    internal var proxyGroup: String? = null
+    internal var rulesSites = false
+    internal var appsAll = false
+    internal var appsQuery = ""
+    internal var connPaused = false
+    internal val connRows = ArrayList<org.json.JSONObject>()
+    internal val checking = HashSet<String>()
+
+    private lateinit var content: FrameLayout
+    private lateinit var nav: LinearLayout
+    private var pendingStart = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        settings = Store.load(this)
+        control = Control(this) { ui.post { if (tab == Tab.HOME && form == null) render() } }
+        window.setBackgroundDrawable(ColorDrawable(C.BG))
+
+        content = FrameLayout(this)
+        nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(C.NAV)
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(C.BG)
+            addView(content, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(View(context).apply { setBackgroundColor(0xFF23262B.toInt()) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
+            addView(nav, LinearLayout.LayoutParams(MATCH_PARENT, dp(68)))
+        }
+        // Отступы под системные полосы (Android 15+ рисует окно под ними).
+        root.setOnApplyWindowInsetsListener { v, ins ->
+            val bars = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+            v.setPadding(0, bars.top, 0, bars.bottom)
+            ins
+        }
+        setContentView(root)
+
+        if (savedInstanceState == null && FirstRun.needed(this)) form = { firstRunView() }
+        render()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        control.bind()
+        render()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopConnections()
+        control.unbind()
+    }
+
+    /*
+     * «Назад» (Android 16+: только через OnBackInvokedCallback). Пока открыта форма или не главный
+     * раздел — закрываем их; на главной обработчик снят, и «Назад» сворачивает окно как обычно.
+     */
+    private val back = android.window.OnBackInvokedCallback {
+        if (form != null) {
+            form = null
+            render()
+        } else if (tab != Tab.HOME) {
+            open(Tab.HOME)
+        }
+    }
+    private var backOn = false
+
+    private fun syncBack() {
+        val want = form != null || tab != Tab.HOME
+        if (want == backOn) return
+        if (want) onBackInvokedDispatcher.registerOnBackInvokedCallback(
+            android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
+        else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
+        backOn = want
+    }
+
+    fun open(t: Tab) {
+        if (tab == Tab.CONNECTIONS && t != Tab.CONNECTIONS) stopConnections()
+        tab = t
+        form = null
+        render()
+    }
+
+    fun render() {
+        content.removeAllViews()
+        val v = form?.invoke() ?: when (tab) {
+            Tab.HOME -> homeView()
+            Tab.PROXIES -> proxiesView()
+            Tab.RULES -> rulesView()
+            Tab.CONNECTIONS -> connectionsView()
+            Tab.SETTINGS -> settingsView()
+        }
+        content.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        renderNav()
+        syncBack()
+    }
+
+    private fun renderNav() {
+        nav.removeAllViews()
+        for (t in Tab.entries) {
+            val on = t == tab && form == null
+            nav.addView(vbox(4) {
+                gravity = Gravity.CENTER
+                background = pressable(ColorDrawable(C.NAV), 0)
+                addView(icon(t.icon, if (on) C.ACCENT else C.MUTED, 22).apply {
+                    (layoutParams as LinearLayout.LayoutParams).gravity = Gravity.CENTER_HORIZONTAL
+                })
+                addView(text(t.title, 11f, if (on) C.ACCENT else C.MUTED, bold = on).apply {
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                })
+                contentDescription = t.title
+                setOnClickListener { open(t) }
+            }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        }
+    }
+
+    /** Сохранить настройки; reload — перечитать в службе VPN, если она работает. */
+    fun save(s: Settings, reload: Boolean = true) {
+        settings = s
+        Store.save(this, s)
+        if (reload && Status.read(this).state == Status.State.ON) TunnelService.start(this)
+    }
+
+    fun vpnOn(): Boolean = Status.read(this).state == Status.State.ON
+
+    fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    fun startVpn() {
+        val ask = VpnService.prepare(this)
+        if (ask != null) {
+            pendingStart = true
+            @Suppress("DEPRECATION")
+            startActivityForResult(ask, REQ_VPN)
+            return
+        }
+        Status.write(this, Status.State.OFF, "")
+        TunnelService.start(this)
+        ui.postDelayed({ render() }, 900)
+    }
+
+    fun stopVpn() {
+        TunnelService.stop(this)
+        ui.postDelayed({ render() }, 600)
+    }
+
+    fun askNotifications() {
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
+    }
+
+    @Deprecated("Activity без AndroidX")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            REQ_VPN -> {
+                if (resultCode == RESULT_OK) {
+                    if (pendingStart) startVpn()
+                } else toast("Без разрешения VPN приложение не работает")
+                pendingStart = false
+                FirstRun.done(this)
+                render()
+            }
+            REQ_EXPORT -> if (resultCode == RESULT_OK) data?.data?.let { Backup.export(this, it) }
+            REQ_IMPORT -> if (resultCode == RESULT_OK) data?.data?.let { Backup.import(this, it) }
+        }
+    }
+
+    fun confirm(title: String, msg: String, yes: String, action: () -> Unit) {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(title).setMessage(msg)
+            .setPositiveButton(yes) { _, _ -> action() }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    fun ask(title: String, value: String, ok: String, action: (String) -> Unit) {
+        val f = field(value)
+        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(f) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(title).setView(box)
+            .setPositiveButton(ok) { _, _ -> action(f.text.toString().trim()) }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    companion object {
+        const val REQ_VPN = 1
+        const val REQ_NOTIFY = 2
+        const val REQ_EXPORT = 3
+        const val REQ_IMPORT = 4
+    }
+}

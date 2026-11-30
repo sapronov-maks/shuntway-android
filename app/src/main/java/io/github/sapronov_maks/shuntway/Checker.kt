@@ -1,0 +1,125 @@
+package io.github.sapronov_maks.shuntway
+
+import android.content.Context
+import android.util.Base64
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+
+/**
+ * Проверка прокси — только кнопкой (как в xray-desk): один запрос через прокси к
+ * https://www.cloudflare.com/cdn-cgi/trace → отклик, выходной IP (`ip=`) и страна (`loc=`).
+ * Окно исключено из VPN, поэтому проверка идёт напрямую к прокси и работает при выключенном VPN.
+ * VLESS — тот же запрос через временный Xray в отдельном процессе (CheckService).
+ */
+object Checker {
+    private const val HOST = "www.cloudflare.com"
+    private const val TIMEOUT = 10_000
+
+    fun check(ctx: Context, p: Proxy): Check = try {
+        when (val k = p.kind) {
+            // VLESS — в отдельном процессе `:check` (CheckService): Xray не остаётся в окне.
+            is ProxyKind.VlessKind -> CheckService.check(ctx, p)
+            is ProxyKind.Http -> trace(k.server, http = true)
+            is ProxyKind.Socks -> trace(k.server, http = false)
+        }
+    } catch (e: Exception) {
+        failed()
+    }
+
+    fun now(): String = SimpleDateFormat("HH:mm", Locale.ROOT).format(Date())
+
+    fun failed() = Check(false, 0, "", "", now())
+
+    fun trace(s: ProxyServer, http: Boolean): Check {
+        val at = now()
+        val t0 = System.nanoTime()
+        Socket().use { sock ->
+            sock.soTimeout = TIMEOUT
+            sock.connect(InetSocketAddress(s.address, s.port), TIMEOUT)
+            val inp = sock.getInputStream()
+            val out = sock.getOutputStream()
+            if (http) httpConnect(inp, out, s) else socksConnect(inp, out, s)
+            val tls = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                .createSocket(sock, HOST, 443, true) as SSLSocket
+            tls.use {
+                it.startHandshake()
+                it.outputStream.write("GET /cdn-cgi/trace HTTP/1.1\r\nHost: $HOST\r\nConnection: close\r\n\r\n".toByteArray())
+                it.outputStream.flush()
+                val body = it.inputStream.readBytes().toString(Charsets.UTF_8)
+                val ms = ((System.nanoTime() - t0) / 1_000_000).toInt()
+                val ip = Regex("(?m)^ip=(.+)$").find(body)?.groupValues?.get(1)?.trim().orEmpty()
+                val loc = Regex("(?m)^loc=(.+)$").find(body)?.groupValues?.get(1)?.trim().orEmpty()
+                return Check(ip.isNotEmpty(), ms, ip, loc, at)
+            }
+        }
+    }
+
+    private fun httpConnect(inp: InputStream, out: OutputStream, s: ProxyServer) {
+        val auth = if (s.user.isNotEmpty()) {
+            val b = Base64.encodeToString("${s.user}:${s.pass}".toByteArray(), Base64.NO_WRAP)
+            "Proxy-Authorization: Basic $b\r\n"
+        } else ""
+        out.write("CONNECT $HOST:443 HTTP/1.1\r\nHost: $HOST:443\r\n$auth\r\n".toByteArray())
+        out.flush()
+        val head = StringBuilder()
+        while (!head.endsWith("\r\n\r\n")) {
+            val c = inp.read()
+            if (c < 0 || head.length > 4096) throw IllegalStateException("нет ответа")
+            head.append(c.toChar())
+        }
+        val code = head.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+        if (code !in 200..299) throw IllegalStateException("отказ $code")
+    }
+
+    private fun socksConnect(inp: InputStream, out: OutputStream, s: ProxyServer) {
+        val withAuth = s.user.isNotEmpty()
+        out.write(if (withAuth) byteArrayOf(5, 1, 2) else byteArrayOf(5, 1, 0))
+        out.flush()
+        val m = readN(inp, 2)
+        if (m[0].toInt() != 5) throw IllegalStateException("не SOCKS5")
+        when (m[1].toInt() and 0xff) {
+            0 -> {}
+            2 -> {
+                val u = s.user.toByteArray()
+                val p = s.pass.toByteArray()
+                out.write(byteArrayOf(1, u.size.toByte()) + u + byteArrayOf(p.size.toByte()) + p)
+                out.flush()
+                if (readN(inp, 2)[1].toInt() != 0) throw IllegalStateException("неверный логин")
+            }
+            else -> throw IllegalStateException("способ входа не подходит")
+        }
+        val h = HOST.toByteArray()
+        out.write(byteArrayOf(5, 1, 0, 3, h.size.toByte()) + h + byteArrayOf(1, 0xBB.toByte()))
+        out.flush()
+        val r = readN(inp, 4)
+        if (r[1].toInt() != 0) throw IllegalStateException("отказ ${r[1]}")
+        when (r[3].toInt()) {
+            1 -> readN(inp, 4 + 2)
+            4 -> readN(inp, 16 + 2)
+            3 -> readN(inp, (inp.read() and 0xff) + 2)
+        }
+    }
+
+    private fun readN(inp: InputStream, n: Int): ByteArray {
+        val b = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val r = inp.read(b, off, n - off)
+            if (r < 0) throw IllegalStateException("оборвано")
+            off += r
+        }
+        return b
+    }
+
+    /** Название страны по коду (NL → Нидерланды). */
+    fun country(code: String): String =
+        if (code.length == 2) Locale.Builder().setRegion(code).build().getDisplayCountry(Locale.forLanguageTag("ru"))
+            .ifEmpty { code } else code
+}

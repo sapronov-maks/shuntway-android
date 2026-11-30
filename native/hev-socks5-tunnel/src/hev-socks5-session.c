@@ -1,0 +1,246 @@
+/*
+ ============================================================================
+ Name        : hev-socks5-session.c
+ Author      : hev <r@hev.cc>
+ Copyright   : Copyright (c) 2017 - 2023 hev
+ Description : Socks5 Session
+ ============================================================================
+ */
+
+#include <string.h>
+#include <netinet/in.h>
+
+#include <lwip/ip_addr.h>
+
+#include "hev-utils.h"
+#include "hev-logger.h"
+#include "hev-config.h"
+#include "hev-config-const.h"
+#include "hev-socks5-client.h"
+#include "hev-socks5-tunnel.h"
+#include "hev-socks5-client-tcp.h"
+#include "sw-exits.h"
+#include "sw-http.h"
+#include "hev-mapped-dns.h"
+
+#include "hev-socks5-session.h"
+
+static void
+sw_to_sockaddr (const ip_addr_t *ip, u16_t port, struct sockaddr_storage *ss)
+{
+    memset (ss, 0, sizeof (*ss));
+    if (IP_IS_V6 (ip)) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ss;
+        s6->sin6_family = AF_INET6;
+        memcpy (&s6->sin6_addr, ip_2_ip6 (ip)->addr, 16);
+        s6->sin6_port = htons (port);
+    } else {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)ss;
+        s4->sin_family = AF_INET;
+        s4->sin_addr.s_addr = ip_2_ip4 (ip)->addr;
+        s4->sin_port = htons (port);
+    }
+}
+
+void
+sw_session_set_addrs (HevSocks5SessionData *data, int proto,
+                      const void *src_ip, unsigned short src_port,
+                      const void *dst_ip, unsigned short dst_port)
+{
+    const ip_addr_t *dip = dst_ip;
+    HevMappedDNS *dns;
+
+    data->sw_proto = proto;
+    sw_to_sockaddr (src_ip, src_port, &data->sw_src);
+    sw_to_sockaddr (dst_ip, dst_port, &data->sw_dst);
+
+    data->sw_host[0] = '\0';
+    dns = hev_mapped_dns_get ();
+    if (dns && !IP_IS_V6 (dip)) {
+        const char *name =
+            hev_mapped_dns_lookup (dns, ntohl (ip_2_ip4 (dip)->addr));
+        if (name) {
+            strncpy (data->sw_host, name, sizeof (data->sw_host) - 1);
+            data->sw_host[sizeof (data->sw_host) - 1] = '\0';
+        }
+    }
+}
+
+void
+hev_socks5_session_run (HevSocks5Session *self)
+{
+    HevSocks5SessionIface *iface;
+    HevSocks5SessionData *data;
+    const SwExit *exit;
+    HevConfigServer *srv;
+    int res;
+
+    LOG_D ("%p socks5 session run", self);
+
+    if (!hev_socks5_get_timeout (HEV_SOCKS5 (self)))
+        return;
+
+    /* shuntway: выход — по приложению, открывшему соединение. */
+    data = (HevSocks5SessionData *)hev_socks5_session_get_node (self);
+    exit = sw_exits_route (data->sw_proto, (struct sockaddr *)&data->sw_src,
+                           (struct sockaddr *)&data->sw_dst,
+                           data->sw_host[0] ? data->sw_host : NULL);
+    if (!exit) {
+        LOG_D ("%p session blocked", self);
+        return;
+    }
+    /* HTTP-прокси возит только TCP: UDP через него блокируется, не уходит мимо. */
+    if (exit->type == SW_EXIT_HTTP && data->sw_proto != IPPROTO_TCP)
+        return;
+
+    srv = (HevConfigServer *)&exit->srv;
+
+    res = hev_socks5_client_connect (HEV_SOCKS5_CLIENT (self), srv->addr,
+                                     srv->port);
+    if (res < 0) {
+        LOG_I ("%p socks5 session connect", self);
+        sw_exits_report (exit, 0);
+        return;
+    }
+
+    if (exit->type == SW_EXIT_HTTP) {
+        HevSocks5ClientTCP *tcp = HEV_SOCKS5_CLIENT_TCP (self);
+
+        /* Как в hev_socks5_client_handshake: с рукопожатия и дальше —
+         * время простоя TCP (после connect стояло время connect). */
+        hev_socks5_set_timeout (HEV_SOCKS5 (self),
+                                hev_config_get_misc_tcp_read_write_timeout ());
+        res = sw_http_connect (HEV_SOCKS5 (self), tcp->addr, srv->user,
+                               srv->pass);
+        if (res < 0) {
+            LOG_I ("%p http session handshake", self);
+            sw_exits_report (exit, 0);
+            return;
+        }
+    } else {
+        if (srv->user && srv->pass) {
+            hev_socks5_client_set_auth (HEV_SOCKS5_CLIENT (self), srv->user,
+                                        srv->pass);
+        }
+
+        res = hev_socks5_client_handshake (HEV_SOCKS5_CLIENT (self),
+                                           srv->pipeline);
+        if (res < 0) {
+            LOG_I ("%p socks5 session handshake", self);
+            sw_exits_report (exit, 0);
+            return;
+        }
+    }
+    sw_exits_report (exit, 1);
+
+    iface = HEV_OBJECT_GET_IFACE (self, HEV_SOCKS5_SESSION_TYPE);
+    iface->splicer (self);
+}
+
+void
+hev_socks5_session_terminate (HevSocks5Session *self)
+{
+    HevSocks5SessionIface *iface;
+
+    LOG_D ("%p socks5 session terminate", self);
+
+    iface = HEV_OBJECT_GET_IFACE (self, HEV_SOCKS5_SESSION_TYPE);
+    hev_socks5_set_timeout (HEV_SOCKS5 (self), 0);
+    hev_task_wakeup (iface->get_task (self));
+}
+
+/*
+ * Wait for I/O while the session has nothing in flight. The caller must have
+ * left the frame that holds its buffers, so that after an idle period the
+ * stack memory below can be released. A timeout not longer than the idle
+ * period is waited as is, without releasing.
+ *
+ * Returns 1 when the stack has been released. The caller must poll its I/O
+ * again, as a wakeup arriving with the idle timer is not seen here, and pass
+ * released as nonzero to the next wait if it still has nothing to do.
+ */
+int
+hev_socks5_session_idle_wait (HevSocks5Session *self, int released)
+{
+    HevSocks5 *s5 = HEV_SOCKS5 (self);
+    int timeout = s5->timeout;
+    int remain;
+
+    if (!released && (timeout < 0 || timeout > SESSION_IDLE_RELEASE_TIME)) {
+        remain = hev_task_sleep (SESSION_IDLE_RELEASE_TIME);
+        if (remain > 0)
+            goto woken;
+
+        hev_task_release_stack (hev_task_self ());
+        return 1;
+    }
+
+    if (timeout < 0) {
+        hev_task_yield (HEV_TASK_WAITIO);
+        goto woken;
+    }
+
+    /* The timeout may be changed (terminate) while sleeping. */
+    if (released && timeout > SESSION_IDLE_RELEASE_TIME)
+        timeout -= SESSION_IDLE_RELEASE_TIME;
+
+    remain = hev_task_sleep (timeout);
+    if (remain <= 0) {
+        LOG_I ("%p io timeout", self);
+        return -1;
+    }
+
+woken:
+    hev_socks5_tunnel_update_session (hev_socks5_session_get_node (self));
+    return 0;
+}
+
+void
+hev_socks5_session_set_task (HevSocks5Session *self, HevTask *task)
+{
+    HevSocks5SessionIface *iface;
+
+    iface = HEV_OBJECT_GET_IFACE (self, HEV_SOCKS5_SESSION_TYPE);
+    iface->set_task (self, task);
+}
+
+HevListNode *
+hev_socks5_session_get_node (HevSocks5Session *self)
+{
+    HevSocks5SessionIface *iface;
+
+    iface = HEV_OBJECT_GET_IFACE (self, HEV_SOCKS5_SESSION_TYPE);
+    return iface->get_node (self);
+}
+
+int
+hev_socks5_session_bind (HevSocks5 *self, int fd, const struct sockaddr *dest)
+{
+    HevConfigServer *srv;
+    unsigned int mark;
+
+    LOG_D ("%p socks5 session bind", self);
+
+    srv = hev_config_get_socks5_server ();
+    mark = srv->mark;
+
+    if (mark) {
+        int res;
+
+        res = set_sock_mark (fd, mark);
+        if (res < 0)
+            return -1;
+    }
+
+    set_sock_tcp_fastopen (fd, srv->fastopen);
+
+    return 0;
+}
+
+void *
+hev_socks5_session_iface (void)
+{
+    static char type;
+
+    return &type;
+}

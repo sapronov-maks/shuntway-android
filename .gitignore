@@ -1,0 +1,32 @@
+# Сборка
+.gradle/
+build/
+**/build/
+.cxx/
+.externalNativeBuild/
+local.properties
+*.apk
+*.aab
+
+# Подпись и секреты — не в git
+keystore/
+*.jks
+*.keystore
+keystore.properties
+.env
+
+# IDE и мусор
+.idea/
+*.iml
+.DS_Store
+*.log
+
+# Снимки проверок
+.playwright-mcp/
+
+# Xray для Android (60 МБ) — скачивается: см. native/README.md
+app/libs/*.aar
+app/libs/*.jar
+
+# Личные документы — отдельный закрытый репозиторий, склонирован в docs/
+docs/
