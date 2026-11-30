@@ -264,8 +264,12 @@ fun Context.scroll(content: View): ScrollView = ScrollView(this).apply {
     addView(content, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 }
 
-/** Выдвижная панель снизу. content — содержимое без кнопки «Готово» (её добавляет вызывающий). */
-fun Activity.sheet(title: String, content: View, bottom: View? = null, onDismiss: () -> Unit = {}): Dialog {
+/**
+ * Выдвижная панель снизу. content — содержимое без кнопки «Готово» (её добавляет вызывающий); top — над
+ * прокручиваемой частью (поиск, фильтры); tall — сразу на 85% экрана (длинный список не «прыгает» при поиске).
+ */
+fun Activity.sheet(title: String, content: View, bottom: View? = null, top: View? = null, tall: Boolean = false,
+                   onDismiss: () -> Unit = {}): Dialog {
     val d = Dialog(this)
     d.requestWindowFeature(Window.FEATURE_NO_TITLE)
     val root = vbox(14) {
@@ -283,6 +287,7 @@ fun Activity.sheet(title: String, content: View, bottom: View? = null, onDismiss
                 setOnClickListener { d.dismiss() }
             })
         })
+        if (top != null) addView(top, lp())
         addView(scroll(content), lp(MATCH_PARENT, 0, 1f))
         if (bottom != null) addView(bottom, lp())
     }
@@ -300,7 +305,7 @@ fun Activity.sheet(title: String, content: View, bottom: View? = null, onDismiss
     // Не выше 85% экрана — список внутри прокручивается.
     d.setOnShowListener {
         val max = (resources.displayMetrics.heightPixels * 0.85f).toInt()
-        if (root.height > max) d.window?.setLayout(MATCH_PARENT, max)
+        if (tall || root.height > max) d.window?.setLayout(MATCH_PARENT, max)
     }
     d.setOnDismissListener { onDismiss() }
     d.show()

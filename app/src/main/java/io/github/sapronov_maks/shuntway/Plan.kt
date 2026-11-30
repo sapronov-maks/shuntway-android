@@ -26,6 +26,8 @@ class Plan private constructor(
     /** Все соединения без правила сайта — в один выход: Android не спрашиваем. -1 — спрашивать. */
     val single: Int,
     val warnings: List<String>,
+    /** Всё, от чего зависит пересылка (без имён прокси и портов Xray): совпал — перезапускать VPN незачем. */
+    val key: String,
 ) {
     /** Строка таблицы выходов для C. */
     class Exit(val type: Int, val address: String, val port: Int, val user: String, val pass: String, val label: String)
@@ -35,8 +37,13 @@ class Plan private constructor(
         const val DIRECT = 63
         private const val MAX = 63
 
-        /** null + текст ошибки, если включать нечего. */
-        fun build(s: Settings, pm: PackageManager, self: String): Pair<Plan?, String?> {
+        private fun socksType(p: Proxy) = if (p.noUdp) Native.EXIT_SOCKS5_TCP else Native.EXIT_SOCKS5
+
+        /**
+         * План всегда есть: включённый VPN работает, пока его не выключит пользователь. Не выбран выход
+         * или приложения — всё идёт напрямую через приложение (VPN поднят, значок на месте), пока их не выберут.
+         */
+        fun build(s: Settings, pm: PackageManager, self: String): Plan {
             val exits = mutableListOf<Exit>()
             val ids = mutableMapOf<String, Int>()
             val coreProxies = mutableListOf<Proxy>()
@@ -48,9 +55,9 @@ class Plan private constructor(
                 val k = p.kind
                 exits += when (k) {
                     is ProxyKind.Http -> Exit(Native.EXIT_HTTP, k.server.address, k.server.port, k.server.user, k.server.pass, p.title)
-                    is ProxyKind.Socks -> Exit(Native.EXIT_SOCKS5, k.server.address, k.server.port, k.server.user, k.server.pass, p.title)
+                    is ProxyKind.Socks -> Exit(socksType(p), k.server.address, k.server.port, k.server.user, k.server.pass, p.title)
                     // Адрес входа Xray — ниже, когда известны свободные порты.
-                    is ProxyKind.VlessKind -> Exit(Native.EXIT_SOCKS5, "", 0, "", "", p.title)
+                    is ProxyKind.VlessKind -> Exit(socksType(p), "", 0, "", "", p.title)
                 }
                 if (k.core) {
                     coreProxies += p
@@ -79,13 +86,13 @@ class Plan private constructor(
 
             when (s.mode) {
                 Mode.ALL -> {
-                    val vpn = s.proxy(s.vpn)?.let(::exitOf) ?: return null to "Не выбран выход для «Весь телефон»"
-                    fallback = vpn
+                    val vpn = s.proxy(s.vpn)?.let(::exitOf)
+                    fallback = vpn ?: DIRECT
                     for (a in s.apps) {
                         if (a.pkg == self) continue
                         val e = targetExit(a.target, vpn) ?: continue
                         when {
-                            e == vpn -> {}
+                            e == fallback -> {}
                             e == DIRECT && !hasSites -> disallowed += a.pkg
                             else -> uid(a.pkg)?.let { uids[it] = e }
                         }
@@ -99,9 +106,10 @@ class Plan private constructor(
                         uids[u] = e
                         allowed += a.pkg
                     }
-                    if (allowed.isEmpty() && !hasSites) return null to "Нет приложений с прокси и правил сайтов"
+                    // Ни одного приложения — VPN не выключаем: в нём весь телефон, всё напрямую, пока их не выберут.
+                    val none = allowed.isEmpty() && !hasSites
                     // С правилами сайтов в VPN весь телефон: невыбранные приложения — «напрямую» через C.
-                    fallback = if (hasSites) DIRECT else BLOCK
+                    fallback = if (hasSites || none) DIRECT else BLOCK
                     if (hasSites) allowed.clear()
                 }
             }
@@ -110,24 +118,35 @@ class Plan private constructor(
             // C проверяет: правило сайта → этот выход → вопрос «чьё соединение».
             val single = when {
                 // Весь телефон или с правилами сайтов: исключений по приложениям нет — всё в общий выход.
-                s.mode == Mode.ALL || hasSites -> if (uids.isEmpty()) fallback else -1
+                s.mode == Mode.ALL || hasSites || allowed.isEmpty() -> if (uids.isEmpty()) fallback else -1
                 // Только выбранные (в VPN только они): у всех один и тот же выход.
                 else -> uids.values.toSet().singleOrNull()?.takeIf { it != BLOCK } ?: -1
+            }
+
+            val direct = fallback == DIRECT || DIRECT in uids.values || siteRules.any { it.second == DIRECT }
+            // До выбора портов Xray: у выходов VLESS адрес ещё пустой, вместо него — их ссылка целиком.
+            val key = buildString {
+                append(s.mode).append('|').append(allowed.distinct()).append('|').append(disallowed.distinct()).append('|')
+                exits.forEach { e -> append(e.type).append(',').append(e.address).append(',').append(e.port).append(',')
+                    .append(e.user).append(',').append(e.pass).append(';') }
+                append('|')
+                coreProxies.forEach { append(Settings.kindJson(it.kind)).append(';') }
+                append('|').append(siteRules).append('|').append(uids.toSortedMap()).append('|')
+                append(fallback).append('|').append(single).append('|').append(direct)
             }
 
             // Свободные порты для входов Xray и их адреса в таблице выходов.
             val inbounds = Core.allocate(coreProxies)
             inbounds.forEachIndexed { i, b ->
                 val id = coreIds[i]
-                exits[id] = Exit(Native.EXIT_SOCKS5, "127.0.0.1", b.port, b.user, b.pass, exits[id].label)
+                exits[id] = Exit(exits[id].type, "127.0.0.1", b.port, b.user, b.pass, exits[id].label)
             }
 
-            val direct = fallback == DIRECT || DIRECT in uids.values || siteRules.any { it.second == DIRECT }
             val labels = exits.mapIndexed { i, e -> i to e.label }.toMap()
             return Plan(
                 s.mode, allowed.distinct(), disallowed.distinct(), exits, siteRules, inbounds, direct,
-                Router.Table(uids, fallback, labels), single, warnings.distinct(),
-            ) to null
+                Router.Table(uids, fallback, labels), single, warnings.distinct(), key,
+            )
         }
     }
 }

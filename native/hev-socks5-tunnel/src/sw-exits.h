@@ -25,6 +25,9 @@ typedef enum
     SW_EXIT_BLOCK = 0,
     SW_EXIT_SOCKS5 = 1,
     SW_EXIT_HTTP = 2,
+    /* SOCKS5 только для TCP: UDP через него не пускается (блок), если
+     * провайдер режет UDP к прокси — приложения сразу уходят на TCP. */
+    SW_EXIT_SOCKS5_TCP = 3,
 } SwExitType;
 
 typedef struct _XaExit SwExit;

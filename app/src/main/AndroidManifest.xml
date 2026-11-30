@@ -6,6 +6,8 @@
     <!-- Тип фоновой службы для VPN-приложений (Android 14+). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Обновление кнопкой из выпусков GitHub (Updater). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Список приложений телефона — для правил «приложение → выход». -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
@@ -46,5 +48,10 @@
             android:name=".CheckService"
             android:exported="false"
             android:process=":check" />
+
+        <!-- Ответ Android на установку обновления. -->
+        <receiver
+            android:name=".InstallReceiver"
+            android:exported="false" />
     </application>
 </manifest>

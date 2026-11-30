@@ -13,6 +13,8 @@ object Native {
     const val EXIT_BLOCK = 0
     const val EXIT_SOCKS5 = 1
     const val EXIT_HTTP = 2
+    /** SOCKS5 без UDP (UDP — блок). */
+    const val EXIT_SOCKS5_TCP = 3
 
     @JvmStatic external fun start(config: String, tunFd: Int): Boolean
     @JvmStatic external fun stop(): Boolean

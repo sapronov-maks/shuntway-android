@@ -105,7 +105,8 @@ sw_exits_set (int id, int type, const char *addr, int port, const char *user,
 
     if (id < 0 || id >= SW_EXIT_DIRECT_ID)
         return -1;
-    if (type != SW_EXIT_SOCKS5 && type != SW_EXIT_HTTP && type != SW_EXIT_BLOCK)
+    if (type != SW_EXIT_SOCKS5 && type != SW_EXIT_SOCKS5_TCP &&
+        type != SW_EXIT_HTTP && type != SW_EXIT_BLOCK)
         return -1;
 
     e = &exits[id];

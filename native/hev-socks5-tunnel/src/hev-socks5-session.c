@@ -89,8 +89,10 @@ hev_socks5_session_run (HevSocks5Session *self)
         LOG_D ("%p session blocked", self);
         return;
     }
-    /* HTTP-прокси возит только TCP: UDP через него блокируется, не уходит мимо. */
-    if (exit->type == SW_EXIT_HTTP && data->sw_proto != IPPROTO_TCP)
+    /* HTTP-прокси возит только TCP: UDP через него блокируется, не уходит мимо.
+     * Так же — SOCKS5 с выключенным UDP. */
+    if ((exit->type == SW_EXIT_HTTP || exit->type == SW_EXIT_SOCKS5_TCP) &&
+        data->sw_proto != IPPROTO_TCP)
         return;
 
     srv = (HevConfigServer *)&exit->srv;

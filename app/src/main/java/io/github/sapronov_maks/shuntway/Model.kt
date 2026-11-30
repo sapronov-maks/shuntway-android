@@ -88,8 +88,13 @@ sealed class ProxyKind {
 /** Последняя проверка прокси (кнопкой). */
 data class Check(val ok: Boolean, val ms: Int, val ip: String, val country: String, val at: String)
 
-data class Proxy(val id: String, val name: String, val kind: ProxyKind, val check: Check? = null) {
+/** noUdp — UDP через этот прокси не пускать (блок): если провайдер режет UDP к прокси или банит за него. */
+data class Proxy(val id: String, val name: String, val kind: ProxyKind, val check: Check? = null,
+                 val noUdp: Boolean = false) {
     val title: String get() = name.ifEmpty { "${kind.address}:${kind.port}" }
+
+    /** Возит ли UDP (звонки, игры): HTTP — никогда, остальные — если не выключено. */
+    val udp: Boolean get() = kind.udp && !noUdp
 }
 
 data class Group(val id: String, val name: String, val proxies: List<Proxy>)
@@ -209,7 +214,7 @@ data class Settings(
             val c = o.optJSONObject("check")?.let {
                 Check(it.optBoolean("ok"), it.optInt("ms"), it.optString("exit_ip"), it.optString("country"), it.optString("at"))
             }
-            return Proxy(o.optString("id"), o.optString("name"), kind, c)
+            return Proxy(o.optString("id"), o.optString("name"), kind, c, o.optBoolean("no_udp"))
         }
 
         private fun server(k: JSONObject) = ProxyServer(
@@ -243,6 +248,7 @@ data class Settings(
             put("id", p.id)
             if (p.name.isNotEmpty()) put("name", p.name)
             put("kind", kindJson(p.kind))
+            if (p.noUdp) put("no_udp", true)
             p.check?.let {
                 put("check", JSONObject().put("ok", it.ok).put("ms", it.ms).put("exit_ip", it.ip)
                     .put("country", it.country).put("at", it.at))

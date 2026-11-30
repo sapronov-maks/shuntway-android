@@ -40,6 +40,9 @@ class MainActivity : Activity() {
 
     // Состояние разделов (не теряется при перерисовке).
     internal var proxyGroup: String? = null
+    internal var proxyQuery = ""
+    /** Итог «Проверить» / ход установки обновления (до закрытия окна). */
+    internal var updateStatus: String? = null
     internal var rulesSites = false
     internal var appsAll = false
     internal var appsQuery = ""
@@ -85,6 +88,8 @@ class MainActivity : Activity() {
         super.onResume()
         control.bind()
         render()
+        // Раз в сутки, только пока окно открыто: нашлась новая версия — показать.
+        Updater.maybeCheck(this) { if (form == null) render() }
     }
 
     override fun onPause() {
@@ -147,7 +152,8 @@ class MainActivity : Activity() {
                 addView(icon(t.icon, if (on) C.ACCENT else C.MUTED, 22).apply {
                     (layoutParams as LinearLayout.LayoutParams).gravity = Gravity.CENTER_HORIZONTAL
                 })
-                addView(text(t.title, 11f, if (on) C.ACCENT else C.MUTED, bold = on).apply {
+                addView(text(if (t == Tab.SETTINGS && Updater.pending(this@MainActivity) != null) t.title + " •" else t.title,
+                    11f, if (on) C.ACCENT else C.MUTED, bold = on).apply {
                     gravity = Gravity.CENTER
                     maxLines = 1
                 })
@@ -161,7 +167,11 @@ class MainActivity : Activity() {
     fun save(s: Settings, reload: Boolean = true) {
         settings = s
         Store.save(this, s)
-        if (reload && Status.read(this).state == Status.State.ON) TunnelService.start(this)
+        if (reload && Status.read(this).state == Status.State.ON) {
+            // Служба перечитает сама и не тронет туннель, если для пересылки ничего не изменилось.
+            TunnelService.start(this)
+            ui.postDelayed({ if (tab == Tab.HOME && form == null) render() }, 700)
+        }
     }
 
     fun vpnOn(): Boolean = Status.read(this).state == Status.State.ON
@@ -202,6 +212,8 @@ class MainActivity : Activity() {
                 } else toast("Без разрешения VPN приложение не работает")
                 pendingStart = false
                 FirstRun.done(this)
+                // Уведомление (значок, пока VPN включён) — после окна VPN, а не одновременно с ним.
+                askNotifications()
                 render()
             }
             REQ_EXPORT -> if (resultCode == RESULT_OK) data?.data?.let { Backup.export(this, it) }

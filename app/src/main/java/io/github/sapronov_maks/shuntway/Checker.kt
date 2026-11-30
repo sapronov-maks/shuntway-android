@@ -37,9 +37,13 @@ object Checker {
 
     fun failed() = Check(false, 0, "", "", now())
 
+    /**
+     * Отклик — как пинг через прокси: от запроса до первого байта ответа на уже готовом соединении
+     * (один круг «телефон → прокси → Cloudflare → обратно»). Подключение к прокси, вход и TLS — несколько
+     * таких кругов, в отклик не входят: иначе получались «1500 мс» при живом быстром прокси.
+     */
     fun trace(s: ProxyServer, http: Boolean): Check {
         val at = now()
-        val t0 = System.nanoTime()
         Socket().use { sock ->
             sock.soTimeout = TIMEOUT
             sock.connect(InetSocketAddress(s.address, s.port), TIMEOUT)
@@ -50,10 +54,13 @@ object Checker {
                 .createSocket(sock, HOST, 443, true) as SSLSocket
             tls.use {
                 it.startHandshake()
+                val t0 = System.nanoTime()
                 it.outputStream.write("GET /cdn-cgi/trace HTTP/1.1\r\nHost: $HOST\r\nConnection: close\r\n\r\n".toByteArray())
                 it.outputStream.flush()
-                val body = it.inputStream.readBytes().toString(Charsets.UTF_8)
+                val first = it.inputStream.read()
                 val ms = ((System.nanoTime() - t0) / 1_000_000).toInt()
+                if (first < 0) throw IllegalStateException("нет ответа")
+                val body = (byteArrayOf(first.toByte()) + it.inputStream.readBytes()).toString(Charsets.UTF_8)
                 val ip = Regex("(?m)^ip=(.+)$").find(body)?.groupValues?.get(1)?.trim().orEmpty()
                 val loc = Regex("(?m)^loc=(.+)$").find(body)?.groupValues?.get(1)?.trim().orEmpty()
                 return Check(ip.isNotEmpty(), ms, ip, loc, at)

@@ -27,6 +27,10 @@ import java.net.InetAddress
 class TunnelService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var plan: Plan? = null
+    /** Имена выходов по номерам (для «не отвечает»): обновляются и без перезапуска туннеля. */
+    private var labels: List<String> = emptyList()
+    /** VPN включён (для журнала: «включён» или «настройки обновлены»). */
+    private var active = false
 
     private val control = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -59,19 +63,31 @@ class TunnelService : VpnService() {
                 stopSelf()
             }
             else -> {
-                // Включение, перечитать настройки или перезапуск системой («Постоянный VPN»).
-                startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+                // Включение, перечитать настройки или перезапуск системой (после закрытия службы, «Постоянный VPN»).
+                try {
+                    startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+                } catch (e: Exception) {
+                    // Перезапуск из фона Android может не разрешить — без падения, честно «выключено».
+                    Journal.add(this, true, "Android не дал снова включить VPN после закрытия службы")
+                    shutdown()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (intent == null) Journal.add(this, true, "Служба VPN была закрыта Android — включена снова")
                 val err = up()
                 if (err != null) {
                     Status.write(this, Status.State.ERROR, err)
                     Journal.add(this, true, err)
                     shutdownTunnel()
+                    active = false
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
             }
         }
-        return START_NOT_STICKY
+        // Android закрыл службу (память, «оптимизация батареи») — пусть поднимет снова с теми же настройками:
+        // VPN выключает только пользователь. После «Выключить» и ошибки служба остановлена сама — не поднимается.
+        return START_STICKY
     }
 
     override fun onRevoke() {
@@ -88,12 +104,29 @@ class TunnelService : VpnService() {
         android.os.Process.killProcess(android.os.Process.myPid())
     }
 
-    /** null — включено, иначе — почему нет. */
+    /**
+     * Включить или перечитать настройки. null — включено, иначе — почему нет (поломка: нет разрешения,
+     * не запустился Xray). Включённый VPN работает, пока его не выключит пользователь: смена режима,
+     * прокси и правил только переключает, туннель не опускается ни на миг.
+     */
     private fun up(): String? {
-        shutdownTunnel()
         val settings = Store.load(this)
-        val (p, err) = Plan.build(settings, packageManager, packageName)
-        if (p == null) return err
+        val p = Plan.build(settings, packageManager, packageName)
+        val cur = plan
+        if (cur != null && cur.key == p.key && Native.isRunning()) {
+            // Для пересылки ничего не изменилось (добавлен прокси, имя, проверка) — соединения не трогаем.
+            labels = p.exits.map { it.label }
+            Router.setup(getSystemService(ConnectivityManager::class.java), packageManager,
+                Router.Table(cur.table.byUid, cur.table.fallback, p.table.labels))
+            Status.write(this, Status.State.ON, p.warnings.joinToString("\n"))
+            return null
+        }
+
+        // Новый интерфейс — до закрытия старого: Android переключает VPN без разрыва
+        // (значок и маршруты не пропадают), рвутся только открытые соединения.
+        val fd = builder(p).establish() ?: return "Android не дал включить VPN (нет разрешения)"
+        shutdownTunnel()
+        tun = fd
 
         Core.start(this, p.core)?.let { return it }
 
@@ -107,6 +140,21 @@ class TunnelService : VpnService() {
         Native.setWatch(Router.watching)
         Router.setup(getSystemService(ConnectivityManager::class.java), packageManager, p.table)
 
+        if (!Native.start(config(), fd.fd)) return "Не запустилась пересылка"
+        val first = !active
+        plan = p
+        labels = p.exits.map { it.label }
+        active = true
+        Status.write(this, Status.State.ON, p.warnings.joinToString("\n"))
+        val what = if (p.mode == Mode.ALL) "весь телефон" else "только выбранные"
+        Journal.add(this, false, (if (first) "VPN включён: " else "Настройки VPN обновлены: ") + what +
+            if (p.sites.isNotEmpty()) ", правил сайтов: ${p.sites.size}" else "")
+        if (p.core.isNotEmpty()) Journal.add(this, false, "Xray запущен для VLESS: ${p.core.size}")
+        p.warnings.forEach { Journal.add(this, true, it) }
+        return null
+    }
+
+    private fun builder(p: Plan): Builder {
         val b = Builder()
             .setSession(getString(R.string.app_name))
             .setMtu(MTU)
@@ -121,17 +169,7 @@ class TunnelService : VpnService() {
         for ((ip, bits) in LAN) b.excludeRoute(IpPrefix(InetAddress.getByName(ip), bits))
         if (p.allowed.isNotEmpty()) p.allowed.forEach { runCatching { b.addAllowedApplication(it) } }
         else p.disallowed.forEach { runCatching { b.addDisallowedApplication(it) } }
-
-        val fd = b.establish() ?: return "Android не дал включить VPN (нет разрешения)"
-        tun = fd
-        if (!Native.start(config(), fd.fd)) return "Не запустилась пересылка"
-        plan = p
-        Status.write(this, Status.State.ON, p.warnings.joinToString("\n"))
-        val what = if (p.mode == Mode.ALL) "весь телефон" else "только выбранные"
-        Journal.add(this, false, "VPN включён: $what" + if (p.sites.isNotEmpty()) ", правил сайтов: ${p.sites.size}" else "")
-        if (p.core.isNotEmpty()) Journal.add(this, false, "Xray запущен для VLESS: ${p.core.size}")
-        p.warnings.forEach { Journal.add(this, true, it) }
-        return null
+        return b
     }
 
     private fun stateJson(): JSONObject {
@@ -141,7 +179,7 @@ class TunnelService : VpnService() {
             val f = Native.fails()
             // «Не отвечает» — 3 и больше неудачных подключений подряд.
             val bad = JSONArray()
-            p.exits.forEachIndexed { i, e -> if (i < f.size && f[i] >= 3) bad.put(e.label) }
+            labels.forEachIndexed { i, label -> if (i < f.size && f[i] >= 3) bad.put(label) }
             o.put("failing", bad)
             o.put("xray", Core.running)
         }
@@ -157,7 +195,8 @@ class TunnelService : VpnService() {
     }
 
     private fun shutdown() {
-        val wasOn = plan != null
+        val wasOn = active
+        active = false
         shutdownTunnel()
         if (Status.read(this).state != Status.State.ERROR) Status.write(this, Status.State.OFF, "")
         if (wasOn) Journal.add(this, false, "VPN выключен")

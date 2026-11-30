@@ -10,6 +10,10 @@ val signProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
+// Версия: файл выпуска Shuntway-<версия>-<архитектура>.apk; versionCode — как Updater.versionKey (1.2.3 → 1002003).
+val appVersion = "0.2"
+val appVersionCode = appVersion.split('.').map { it.toInt() }.let { p -> (p + listOf(0, 0, 0)).let { it[0] * 1_000_000 + it[1] * 1_000 + it[2] } }
+
 // Без AndroidX и прочих библиотек: интерфейс на встроенных элементах Android — меньше памяти (SPEC).
 android {
     namespace = "io.github.sapronov_maks.shuntway"
@@ -18,13 +22,12 @@ android {
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
-        // Рабочий id; окончательный (название приложения) — до первой установки на телефон (PLAN, этап 5).
         applicationId = "io.github.sapronov_maks.shuntway"
         // 33 — Android 13: исключение маршрутов VPN (локальная сеть мимо VPN). Телефон — Android 17.
         minSdk = 33
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = appVersionCode
+        versionName = appVersion
         buildConfigField("String", "XRAY_VERSION", "\"Xray 26.11 (lib 26.11.26)\"")
 
         // Архитектуры (телефон — arm64, эмулятор — x86_64) — в splits ниже.

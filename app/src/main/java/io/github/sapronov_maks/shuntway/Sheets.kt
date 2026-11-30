@@ -52,6 +52,11 @@ private fun MainActivity.proxyNote(p: Proxy): String {
     val c = p.check
     return when {
         p.kind is ProxyKind.Http -> "HTTP — без UDP: звонки и игры не пойдут" + if (c != null && !c.ok) " · не ответил" else ""
+        p.noUdp -> "${p.kind.typeName} — UDP выключен" + when {
+            c == null -> ""
+            !c.ok -> " · не ответил"
+            else -> " · ${c.ms} мс"
+        }
         c == null -> if (p.kind.core) "${p.kind.typeName} — через Xray" else "${p.kind.typeName} · не проверялся"
         !c.ok -> "${p.kind.typeName} — не ответил в ${c.at}"
         else -> "${p.kind.typeName} · ${c.ms} мс"
@@ -60,39 +65,209 @@ private fun MainActivity.proxyNote(p: Proxy): String {
 
 /**
  * Выбор выхода. withDefault — «По умолчанию» (для приложений), proxiesOnly — только прокси (выход VPN),
- * иначе ещё «Напрямую» и «Блок».
+ * иначе ещё «Напрямую» и «Блок». Прокси много — сверху поиск (имя, адрес, IP, страна) и группы,
+ * текущий выход — первым: длинный список листать не нужно.
  */
 internal fun MainActivity.exitPicker(title: String, current: Target?, withDefault: Boolean = false,
                                      proxiesOnly: Boolean = false, onPick: (Target) -> Unit) {
     var dialog: android.app.Dialog? = null
+    fun pick(t: Target) { dialog?.dismiss(); onPick(t) }
+    val all = settings.proxies
+    val many = all.size > PICKER_SEARCH_FROM
+    val cur = (current as? Target.Via)?.let { settings.proxy(it.proxyId) }
+    var query = ""
+    var groupId: String? = null
     val list = vbox {
         background = shape(C.BG, 14, C.BORDER)
         clipToOutline = true
+    }
+
+    fun proxyOption(p: Proxy) = option(p.title, proxyNote(p), p.kind is ProxyKind.Http || p.check?.ok == false,
+        cur?.id == p.id) { pick(Target.Via(p.id)) }
+
+    fun matches(p: Proxy, q: String): Boolean {
+        if (q.isEmpty()) return true
+        val c = p.check
+        return listOf(p.title, p.kind.address, p.kind.typeName, c?.ip.orEmpty(), c?.country.orEmpty(),
+            Checker.country(c?.country.orEmpty())).any { it.lowercase().contains(q) }
+    }
+
+    fun fill() {
+        list.removeAllViews()
         fun add(v: View) {
-            if (childCount > 0) addView(divider())
-            addView(v)
+            if (list.childCount > 0) list.addView(divider())
+            list.addView(v)
         }
-        fun pick(t: Target) { dialog?.dismiss(); onPick(t) }
-        if (!proxiesOnly) {
+        val q = query.trim().lowercase()
+        if (!proxiesOnly && q.isEmpty()) {
             if (withDefault) add(option("По умолчанию",
                 if (settings.mode == Mode.ALL) "как весь телефон — ${settings.proxy(settings.vpn)?.title ?: "выход VPN"}"
                 else "не в VPN (режим «Только выбранные»)", false, current == Target.Default) { pick(Target.Default) })
             add(option("Напрямую", "мимо прокси", false, current == Target.Direct) { pick(Target.Direct) })
             add(option("Блок", "без интернета", false, current == Target.Block) { pick(Target.Block) })
         }
-        settings.groups.forEach { g ->
-            if (g.proxies.isEmpty()) return@forEach
-            if (childCount > 0) addView(divider())
-            addView(groupHead(g.name))
-            g.proxies.forEach { p ->
-                addView(divider())
-                addView(option(p.title, proxyNote(p), p.kind is ProxyKind.Http || p.check?.ok == false,
-                    (current as? Target.Via)?.proxyId == p.id) { pick(Target.Via(p.id)) })
+        if (many && cur != null && q.isEmpty() && groupId == null) {
+            add(groupHead("Сейчас"))
+            list.addView(divider())
+            list.addView(proxyOption(cur))
+        }
+        var shown = 0
+        var found = 0
+        for (g in settings.groups) {
+            if (groupId != null && g.id != groupId) continue
+            val ps = g.proxies.filter { matches(it, q) }
+            if (ps.isEmpty()) continue
+            found += ps.size
+            if (shown >= PICKER_LIMIT) continue
+            add(groupHead(if (many) "${g.name} · ${ps.size}" else g.name))
+            for (p in ps) {
+                if (shown >= PICKER_LIMIT) break
+                list.addView(divider())
+                list.addView(proxyOption(p))
+                shown++
             }
         }
-        if (settings.proxies.isEmpty() && proxiesOnly) addView(text("Сначала добавьте прокси в разделе «Прокси».", 14f, C.MUTED).apply { pad(14) })
+        when {
+            all.isEmpty() && proxiesOnly ->
+                list.addView(text("Сначала добавьте прокси в разделе «Прокси».", 14f, C.MUTED).apply { pad(14) })
+            all.isNotEmpty() && found == 0 && (q.isNotEmpty() || groupId != null) ->
+                add(text("Ничего не найдено", 14f, C.MUTED).apply { pad(14) })
+            found > shown ->
+                add(text("Показаны $shown из $found — уточните поиск", 13f, C.MUTED).apply { pad(14) })
+        }
     }
-    dialog = sheet(title, list)
+
+    val top = if (!many && settings.groups.size < 2) null else vbox(10) {
+        if (many) addView(field("", "Поиск: имя, адрес, IP, страна").apply {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
+            compoundDrawablePadding = dp(10)
+            compoundDrawableTintList = android.content.res.ColorStateList.valueOf(C.MUTED)
+            background = shape(C.BG, 12, C.BORDER)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: Editable?) { query = e.toString(); fill() }
+            })
+        })
+        if (settings.groups.size > 1) {
+            val chips = hbox(8)
+            fun chipsFill() {
+                chips.removeAllViews()
+                chips.addView(chip("Все · ${all.size}", groupId == null) { groupId = null; chipsFill(); fill() })
+                settings.groups.filter { it.proxies.isNotEmpty() }.forEach { g ->
+                    chips.addView(chip("${g.name} · ${g.proxies.size}", groupId == g.id) { groupId = g.id; chipsFill(); fill() })
+                }
+            }
+            chipsFill()
+            addView(android.widget.HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(chips)
+            })
+        }
+    }
+    fill()
+    dialog = sheet(title, list, top = top, tall = many)
+}
+
+/** С какого числа прокси в выборе выхода — поиск; больше скольких строк сразу не показывать. */
+private const val PICKER_SEARCH_FROM = 8
+private const val PICKER_LIMIT = 150
+
+// ---------- Включить прокси ----------
+
+/**
+ * Что сделать с прокси — сразу, без хождения по разделам: весь телефон через него (VPN включается),
+ * одно приложение через него, проверить, изменить. Открывается нажатием на прокси и после добавления.
+ */
+internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
+    var dialog: android.app.Dialog? = null
+    val whole = settings.mode == Mode.ALL && settings.vpn == p.id
+    val apps = settings.apps.filter { (it.target as? Target.Via)?.proxyId == p.id }
+    fun act(title: String, note: String, accent: Boolean, action: () -> Unit) = hbox(12) {
+        pad(14, 8)
+        minimumHeight = dp(52)
+        background = pressable(ColorDrawable(0), 0)
+        addView(vbox(2) {
+            addView(text(title, 15f, if (accent) C.ACCENT else C.TEXT, bold = true, lines = 1))
+            if (note.isNotEmpty()) addView(text(note, 12f, C.MUTED, lines = 2))
+        }, lp(0, WRAP_CONTENT, 1f))
+        addView(icon(R.drawable.ic_chevron, 0xFF6E747C.toInt(), 18))
+        setOnClickListener { dialog?.dismiss(); action() }
+    }
+    val box = vbox(12) {
+        addView(hbox(8) {
+            addView(dot(proxyDot(p)))
+            addView(text(proxyLine(p), 13f, C.MUTED, mono = true, lines = 1), lp(0, WRAP_CONTENT, 1f))
+        })
+        addView(vbox {
+            background = shape(C.BG, 14, C.BORDER)
+            clipToOutline = true
+            addView(act(if (whole) "Весь телефон — уже через него" else "Весь телефон через него",
+                if (whole) "" else "Режим «Весь телефон», VPN включится сам", !whole) { useForPhone(p) })
+            addView(divider())
+            addView(act("Одно приложение через него",
+                if (apps.isEmpty()) "Выбрать приложение — остальные как сейчас"
+                else "Сейчас: " + apps.joinToString(", ") { Apps.label(this@useSheet, it.pkg) }, false) { appChooser(p) })
+            addView(divider())
+            addView(act("Проверить", "Отклик, выходной IP и страна", false) { checkProxies(listOf(p)) })
+            addView(divider())
+            addView(act("Изменить", "Адрес, логин, UDP, группа, удалить", false) { form = { proxyEditView(p) }; render() })
+        })
+    }
+    dialog = sheet(if (added) "Добавлен: ${p.title}" else p.title, box)
+}
+
+/** Весь телефон через прокси и включить VPN (если выключен). */
+internal fun MainActivity.useForPhone(p: Proxy) {
+    save(settings.copy(mode = Mode.ALL, vpn = p.id))
+    if (!vpnOn()) startVpn()
+    toast("Весь телефон через ${p.title}")
+    open(MainActivity.Tab.HOME)
+}
+
+/** Выбор приложения, которое пойдёт через прокси (поиск по названию). */
+internal fun MainActivity.appChooser(p: Proxy) {
+    var dialog: android.app.Dialog? = null
+    var query = ""
+    val list = vbox {
+        background = shape(C.BG, 14, C.BORDER)
+        clipToOutline = true
+    }
+    fun fill() {
+        list.removeAllViews()
+        val q = query.trim().lowercase()
+        val items = Apps.all(this).filter { q.isEmpty() || it.label.lowercase().contains(q) || it.pkg.contains(q) }
+            .sortedWith(compareBy({ settings.appTarget(it.pkg) == Target.Default }, { it.label.lowercase() }))
+        if (items.isEmpty()) list.addView(text("Ничего не найдено", 14f, C.MUTED).apply { pad(14) })
+        items.take(200).forEachIndexed { i, a ->
+            if (i > 0) list.addView(divider())
+            list.addView(row({
+                dialog?.dismiss()
+                save(settings.withApp(a.pkg, Target.Via(p.id)))
+                if (!vpnOn()) startVpn()
+                toast("${a.label} через ${p.title}")
+                render()
+            }) {
+                addView(android.widget.ImageView(context).apply { Apps.icon(this@appChooser, a.pkg)?.let(::setImageDrawable) },
+                    LinearLayout.LayoutParams(dp(36), dp(36)))
+                addView(text(a.label, 15f, bold = true, lines = 1), lp(0, WRAP_CONTENT, 1f))
+                addView(targetPill(settings.appTarget(a.pkg)))
+            })
+        }
+    }
+    val search = field("", "Поиск приложения").apply {
+        setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
+        compoundDrawablePadding = dp(10)
+        compoundDrawableTintList = android.content.res.ColorStateList.valueOf(C.MUTED)
+        background = shape(C.BG, 12, C.BORDER)
+        addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: Editable?) { query = e.toString(); fill() }
+        })
+    }
+    fill()
+    dialog = sheet("Через ${p.title}", list, top = search, tall = true)
 }
 
 // ---------- Вставить список ----------
@@ -158,10 +333,13 @@ internal fun MainActivity.pasteSheet() {
             // Повторы (тот же тип, адрес, порт, логин) с уже добавленными не добавляются.
             val have = s.proxies.map { key(it.kind) }.toHashSet()
             var added = 0
+            var lastAdded: Proxy? = null
             for (it in r.items) {
                 val kind = it.resolve(socks)
                 if (!have.add(key(kind))) continue
-                s = s.withProxy(gid, Proxy("p" + Ids.next(), it.name, kind))
+                val np = Proxy("p" + Ids.next(), it.name, kind)
+                s = s.withProxy(gid, np)
+                lastAdded = np
                 added++
             }
             save(s, reload = false)
@@ -169,6 +347,9 @@ internal fun MainActivity.pasteSheet() {
             Journal.add(this, false, "Добавлено прокси: $added" + if (added < r.items.size) " (повторов: ${r.items.size - added})" else "")
             dialog?.dismiss()
             render()
+            // Один новый — сразу предложить включить; много — выбрать нужный нажатием в списке.
+            if (added == 1) lastAdded?.let { pr -> useSheet(pr, added = true) }
+            else if (added > 1) toast("Добавлено: $added. Нажмите на прокси, чтобы включить его")
         }
     }
 
@@ -281,6 +462,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
     val err = text("", 13f, C.BAD)
     val body = vbox(14)
     val checkLine = text(p?.let { proxyLine(it) } ?: "не проверялся", 12f, C.CHIP_TEXT, mono = true, lines = 1)
+    var noUdp = p?.noUdp ?: false
 
     fun build(): Proxy? {
         val id = p?.id ?: ("p" + Ids.next())
@@ -302,7 +484,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
             if (type == 0) ProxyKind.Http(s) else ProxyKind.Socks(s)
         }
         val keepCheck = p?.check?.takeIf { kind == k }
-        return Proxy(id, name.text.toString().trim(), k, keepCheck)
+        return Proxy(id, name.text.toString().trim(), k, keepCheck, noUdp && k !is ProxyKind.Http)
     }
 
     fun fill() {
@@ -345,6 +527,15 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
             }))
             if (type == 0) body.addView(text("HTTP-прокси возит только TCP: звонки и игры (UDP) через него не пойдут.", 12f, C.WARN))
         }
+        if (type != 0) body.addView(vbox(8) {
+            addView(text("UDP — звонки, игры, быстрый YouTube", 12f, C.MUTED))
+            addView(segmented(listOf("Через прокси", "Не пускать"), if (noUdp) 1 else 0) { i -> noUdp = i == 1; fill() })
+            addView(text(
+                if (noUdp) "UDP через этот прокси блокируется: браузеры и YouTube сразу идут по TCP, звонки и игры не работают."
+                else "Если сайты грузятся с задержкой, звонки не идут или прокси банят — выберите «Не пускать»: " +
+                    "мобильные операторы часто режут UDP к прокси.",
+                12f, if (noUdp) C.WARN else C.MUTED))
+        })
         if (settings.groups.size > 1) body.addView(vbox(8) {
             addView(text("Группа", 12f, C.MUTED))
             addView(android.widget.HorizontalScrollView(context).apply {
@@ -409,6 +600,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
                 proxyGroup = gid
                 form = null
                 render()
+                if (p == null) useSheet(pr, added = true)
             }, lp(0, WRAP_CONTENT, 1f))
         })
     }
