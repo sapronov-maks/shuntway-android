@@ -13,15 +13,16 @@ import android.widget.PopupWindow
 /*
  * «Выходы» — главный раздел, как на ПК: сверху режим (выпадашка) и кнопка «Включено», ниже весь список прокси
  * с поиском, фильтром «Все / Отвечают / Не отвечают» и проверкой. Нажатие на прокси — выход для режимов
- * «Всё через VPN…». Пока VPN включён, выбор режима и выхода ничего не меняет до «Переключить» (решение
- * пользователя 30.11); выключен — сохраняется сразу.
+ * «Всё через VPN…». Нажатие и выбор режима ничего не меняют сами (решения пользователя 30.11 и 01.12): выбранное
+ * применяется только кнопкой — «Переключить», если VPN включён, «Включить», если выключен.
  */
 
 /** Выбранный, но ещё не применённый режим / выход (пока VPN включён); иначе — текущий. */
 internal val MainActivity.draftModeNow: Mode get() = draftMode ?: settings.mode
 internal val MainActivity.draftVpnNow: String? get() = draftVpn ?: settings.vpn
 
-private fun MainActivity.pending(on: Boolean) = on && (draftModeNow != settings.mode || draftVpnNow != settings.vpn)
+/** Есть выбранное, но не применённое (кнопкой «Переключить» / «Включить»). */
+private fun MainActivity.hasDraft() = draftModeNow != settings.mode || draftVpnNow != settings.vpn
 
 /** «Переключить»: применить выбранное — служба перечитает настройки, туннель не опускается. */
 internal fun MainActivity.applyDraft() {
@@ -94,9 +95,8 @@ private fun Proxy.passes(filter: Int): Boolean = when (filter) {
 internal fun MainActivity.homeView(): View {
     val st = Status.read(this)
     val on = st.state == Status.State.ON
-    if (!on) { draftMode = null; draftVpn = null }
     val s = settings
-    val pend = pending(on)
+    val pend = hasDraft()
     val failing = control.state()?.optJSONArray("failing")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
     val mainExit = if (s.mode.viaVpn) s.proxy(s.vpn) else null
     val badExit = when {
@@ -129,7 +129,8 @@ internal fun MainActivity.homeView(): View {
                     if (draftModeNow != s.mode) addView(text("${s.mode.title} → ${draftModeNow.title}", 13f, C.WARN, bold = true))
                     if (draftVpnNow != s.vpn) addView(text("${s.proxy(s.vpn)?.title ?: "нет выхода"} → ${s.proxy(draftVpnNow)?.title ?: "нет выхода"}",
                         13f, C.WARN, bold = true))
-                    addView(text("Применится, когда нажмёте «Переключить»", 12f, C.MUTED))
+                    addView(text(if (on) "Применится, когда нажмёте «Переключить»" else "Применится, когда нажмёте «Включить»",
+                        12f, C.MUTED))
                 }, lp(0, WRAP_CONTENT, 1f))
                 addView(plain("Отменить", C.MUTED) { cancelDraft() })
             })
@@ -180,10 +181,10 @@ internal fun MainActivity.homeView(): View {
         addView(card { addView(listBox) })
         exitRows(listBox, on)
         addView(text(
-            if (draftModeNow.viaVpn) "Нажмите на прокси — он станет выходом для всего телефона. Долгое нажатие — проверить, изменить, " +
-                "одно приложение через него. Сами по себе прокси не проверяются: только кнопкой и при включении."
-            else "Нажмите на прокси — выбрать приложение, которое пойдёт через него. Сами по себе прокси не проверяются: " +
-                "только кнопкой и при включении.",
+            if (draftModeNow.viaVpn) "Нажмите на прокси, чтобы выбрать выход, — применится кнопкой вверху. Долгое нажатие — проверить, " +
+                "изменить, одно приложение через него. Сами по себе прокси не проверяются: только кнопкой и при включении."
+            else "Выход каждого приложения — в «Правилах». Долгое нажатие на прокси — проверить, изменить, одно приложение " +
+                "через него. Сами по себе прокси не проверяются: только кнопкой и при включении.",
             12f, C.MUTED))
     }
 }
@@ -218,8 +219,7 @@ private fun MainActivity.modeMenu(anchor: View, on: Boolean) {
             if (sel) addView(icon(R.drawable.ic_check, C.ACCENT, 18))
             setOnClickListener {
                 pw.dismiss()
-                if (on) draftMode = if (m == settings.mode) null else m
-                else save(settings.copy(mode = m))
+                draftMode = if (m == settings.mode) null else m
                 render()
             }
         })
@@ -239,24 +239,36 @@ private fun MainActivity.powerButton(on: Boolean, pend: Boolean, error: Boolean)
     pad(14, 0)
     gravity = Gravity.CENTER
     val (bg, fg, label) = when {
-        pend -> Triple(C.WARN, 0xFF241806.toInt(), "Переключить")
+        pend && on -> Triple(C.WARN, 0xFF241806.toInt(), "Переключить")
+        pend -> Triple(C.ACCENT, C.ON_ACCENT, "Включить")
         on -> Triple(C.ACCENT, C.ON_ACCENT, "Включено")
         error -> Triple(0xFFA8432B.toInt(), C.TEXT, "Ошибка — включить")
         else -> Triple(C.SURFACE, C.CHIP_TEXT, "Выключено")
     }
     background = pressable(if (pend || on || error) shape(bg, 12) else shape(bg, 12, C.BORDER), 12)
     contentDescription = when {
-        pend -> "Переключить"
+        pend && on -> "Переключить"
+        pend -> "Включить"
         on -> "Включено. Нажмите, чтобы выключить VPN"
         else -> "Выключено. Нажмите, чтобы включить VPN"
     }
-    addView(icon(if (pend) R.drawable.ic_swap else R.drawable.ic_power, fg, 18))
+    addView(icon(if (pend && on) R.drawable.ic_swap else R.drawable.ic_power, fg, 18))
     addView(text(label, 14f, fg, bold = true))
     setOnClickListener {
         when {
-            pend -> applyDraft()
+            pend && on -> applyDraft()
             on -> stopVpn()
-            else -> startVpn()
+            else -> {
+                // «Включить»: сначала выбранное (если есть), потом VPN.
+                if (pend) {
+                    val s = settings.copy(mode = draftModeNow, vpn = draftVpnNow)
+                    draftMode = null
+                    draftVpn = null
+                    save(s)
+                }
+                startVpn()
+                render()
+            }
         }
     }
 }
@@ -325,7 +337,7 @@ private fun MainActivity.exitRow(p: Proxy, on: Boolean): View {
     val s = settings
     val viaVpn = draftModeNow.viaVpn
     val isExit = viaVpn && s.mode.viaVpn && s.vpn == p.id
-    val isNext = viaVpn && pending(on) && draftVpnNow == p.id && s.vpn != p.id
+    val isNext = viaVpn && hasDraft() && draftVpnNow == p.id && s.vpn != p.id
     return hbox(4) {
         setBackgroundColor(when {
             isNext -> 0xFF2A2213.toInt()
@@ -365,11 +377,16 @@ private fun MainActivity.exitRow(p: Proxy, on: Boolean): View {
     }
 }
 
-/** Нажатие на прокси: в режимах «Всё через VPN…» — выход (включён — до «Переключить»); иначе — панель действий. */
+/**
+ * Нажатие на прокси: в режимах «Всё через VPN…» — только отметить «будет»; применяет кнопка («Переключить» /
+ * «Включить»). В «Всё напрямую, кроме…» выхода нет — выходы приложений задаются в «Правилах».
+ */
 private fun MainActivity.pickExit(p: Proxy, on: Boolean) {
-    if (!draftModeNow.viaVpn) { useSheet(p); return }
-    if (on) draftVpn = if (p.id == settings.vpn) null else p.id
-    else save(settings.copy(vpn = p.id))
+    if (!draftModeNow.viaVpn) {
+        toast("В режиме «${Mode.SELECTED.title}» выход у каждого приложения — в «Правилах»")
+        return
+    }
+    draftVpn = if (p.id == settings.vpn) null else p.id
     render()
 }
 
