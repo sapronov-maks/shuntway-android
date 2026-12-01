@@ -16,12 +16,15 @@ The interface is in Russian.
 - **Apps**: an exit per app (default, direct, block or a proxy).
 - **Sites**: a domain (with subdomains), an IP address or a subnet goes through its own exit. A site rule wins over
   an app rule.
-- **Proxies**: groups, pasted as a list (`http://…`, `socks5://…`, `vless://…`, `login:password@ip:port`,
-  `ip:port:login:password`). Tap a proxy to use it right away: for the whole phone or for one app. Search by name,
-  address, IP or country when you have hundreds. Check a proxy with a button: exit IP, country and latency
-  (one round trip through the proxy).
-- **UDP per proxy**: on or off. Some mobile networks block UDP to proxies; with it off, UDP through that proxy is
-  blocked and browsers go over TCP at once.
+- **Exits** (the main screen, like Exits on Windows): the mode and the On button at the top, the proxy list below
+  with search and a Responding / Not responding filter; proxies in use come first as "Assigned". Tap a proxy to make
+  it the exit. While the VPN is on, a different mode or exit applies only when you tap **Switch**. Latency is one
+  round trip through the proxy; the proxies in use are checked when you turn the VPN on or switch, others only by
+  button.
+- **Add proxy**: paste links, one or many (`http://…`, `socks5://…`, `vless://…`, `login:password@ip:port`,
+  `ip:port:login:password`), or fill in the fields on the **Manually** tab. Groups.
+- **Block UDP** for a SOCKS5 or VLESS proxy: for servers without UDP or when the mobile network blocks UDP to the
+  proxy. UDP is blocked at once and never goes direct; browsers switch to TCP.
 - **Stays on**: the app never turns the VPN off by itself. Changing the mode, proxies or rules switches traffic
   without dropping the VPN. So that Android does not close it either, turn on **Always-on VPN**
   (Settings → Leak protection).
@@ -42,7 +45,8 @@ Android 13 or newer.
    `Shuntway-<version>-arm64-v8a.apk` for phones, `x86_64` for emulators.
 2. Open it on the phone and allow installing from that source.
 3. On first start allow the VPN connection and notifications.
-4. **Proxies** → **Paste**: proxy links, one per line. Then tap a proxy → **Whole phone through it**.
+4. **Exits** → **Add proxy**: proxy links, one per line. Tap a proxy to make it the exit, then tap **Off** at the
+   top to turn the VPN on.
 
 Only one VPN works on Android at a time: while Shuntway is on, another VPN app turns off.
 A settings backup file has proxy passwords in plain text, so keep it private.
@@ -51,6 +55,11 @@ A settings backup file has proxy passwords in plain text, so keep it private.
 
 JDK 17+, Android SDK with NDK 30. Put Xray for Android into `app/libs/` (see `native/README.md`), then
 `gradlew assembleRelease`. Release signing reads `keystore.properties` (not in the repository).
+
+## Support the project
+
+Shuntway is free, with no ads and no telemetry. If you find it useful, you can
+[support the project](https://sapronov-maks.github.io/shuntway/support.html).
 
 ## License
 

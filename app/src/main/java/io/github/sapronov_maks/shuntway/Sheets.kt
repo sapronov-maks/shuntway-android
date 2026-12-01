@@ -129,7 +129,7 @@ internal fun MainActivity.exitPicker(title: String, current: Target?, withDefaul
         }
         when {
             all.isEmpty() && proxiesOnly ->
-                list.addView(text("Сначала добавьте прокси в разделе «Прокси».", 14f, C.MUTED).apply { pad(14) })
+                list.addView(text("Сначала добавьте прокси в «Выходах».", 14f, C.MUTED).apply { pad(14) })
             all.isNotEmpty() && found == 0 && (q.isNotEmpty() || groupId != null) ->
                 add(text("Ничего не найдено", 14f, C.MUTED).apply { pad(14) })
             found > shown ->
@@ -219,6 +219,8 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
 
 /** Весь телефон через прокси и включить VPN (если выключен). */
 internal fun MainActivity.useForPhone(p: Proxy) {
+    draftMode = null
+    draftVpn = null
     // Из «Всё напрямую, кроме…» — в «Всё через VPN, кроме…» (правила сохраняются); иначе режим не трогаем.
     save(settings.copy(mode = if (settings.mode == Mode.SELECTED) Mode.ALL else settings.mode, vpn = p.id))
     if (!vpnOn()) startVpn()
@@ -271,6 +273,50 @@ internal fun MainActivity.appChooser(p: Proxy) {
     dialog = sheet("Через ${p.title}", list, top = search, tall = true)
 }
 
+/** Выбор группы — списком (без прокрутки вбок) и «Новая группа». */
+internal fun MainActivity.groupChooser(selected: String?, onPick: (String) -> Unit): View = vbox {
+    background = shape(C.BG, 14, C.BORDER)
+    clipToOutline = true
+    settings.groups.forEachIndexed { i, g ->
+        if (i > 0) addView(divider())
+        addView(option(g.name, "прокси: ${g.proxies.size}", false, g.id == selected) { onPick(g.id) })
+    }
+    if (childCount > 0) addView(divider())
+    addView(hbox(12) {
+        pad(14, 6)
+        minimumHeight = dp(48)
+        background = pressable(ColorDrawable(0), 0)
+        addView(icon(R.drawable.ic_plus, C.ACCENT, 18))
+        addView(text("Новая группа", 15f, C.ACCENT, bold = true))
+        setOnClickListener {
+            ask("Новая группа", "", "Создать") { name ->
+                if (name.isNotEmpty()) {
+                    val g = Group("g" + Ids.next(), name, emptyList())
+                    save(settings.copy(groups = settings.groups + g), reload = false)
+                    onPick(g.id)
+                }
+            }
+        }
+    })
+}
+
+/** Галочка с пояснением (как флажок в окне на ПК). */
+internal fun MainActivity.checkRow(title: String, note: String, on: Boolean, toggle: () -> Unit): View = hbox(12) {
+    gravity = Gravity.TOP
+    pad(0, 6)
+    background = pressable(ColorDrawable(0), 10)
+    contentDescription = title + if (on) ", включено" else ", выключено"
+    addView(FrameLayout(context).apply {
+        background = if (on) shape(C.ACCENT, 6) else shape(0, 6, C.RING_OFF, 2)
+        if (on) addView(icon(R.drawable.ic_check, C.ON_ACCENT, 16), FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+    }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { topMargin = dp(1) })
+    addView(vbox(3) {
+        addView(text(title, 15f, bold = true))
+        addView(text(note, 12f, if (on) C.WARN_SOFT else C.MUTED))
+    }, lp(0, WRAP_CONTENT, 1f))
+    setOnClickListener { toggle() }
+}
+
 // ---------- Вставить список ----------
 
 internal fun MainActivity.pasteSheet() {
@@ -317,13 +363,10 @@ internal fun MainActivity.pasteSheet() {
             typeBox.addView(segmented(listOf("HTTP", "SOCKS5"), if (socks) 1 else 0) { i -> socks = i == 1; refresh() })
         }
         groupBox.removeAllViews()
-        if (settings.groups.size > 1) {
-            groupBox.addView(text("В группу", 12f, C.MUTED))
-            groupBox.addView(android.widget.HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(hbox(8) { settings.groups.forEach { g -> addView(chip(g.name, g.id == groupId) { groupId = g.id; refresh() }) } })
-            })
-        }
+        groupBox.addView(text("В группу", 12f, C.MUTED))
+        groupBox.addView(groupChooser(groupId?.takeIf { id -> settings.groups.any { it.id == id } } ?: settings.groups.firstOrNull()?.id) { id ->
+            groupId = id; refresh()
+        })
         add.text = if (r.items.isEmpty()) "Добавить" else "Добавить ${r.items.size}"
         add.alpha = if (r.items.isEmpty()) 0.5f else 1f
         add.setOnClickListener {
@@ -360,8 +403,12 @@ internal fun MainActivity.pasteSheet() {
         override fun afterTextChanged(e: Editable?) = refresh()
     })
     refresh()
-    dialog = sheet("Вставить список", vbox(14) {
-        addView(text("По одному прокси в строке. Повторы не добавляются.", 12f, C.MUTED))
+    dialog = sheet("Добавить прокси", vbox(14) {
+        addView(segmented(listOf("Вставить", "Вручную"), 0) { i ->
+            if (i == 1) { dialog?.dismiss(); form = { proxyEditView(null) }; render() }
+        })
+        addView(text("Ссылки или строки, по одной в строке: http://, socks5://, vless://, ip:порт:логин:пароль. Повторы не добавляются.",
+            12f, C.MUTED))
         addView(input, lp())
         addView(summary, lp())
         addView(typeBox, lp())
@@ -528,21 +575,12 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
             }))
             if (type == 0) body.addView(text("HTTP-прокси возит только TCP: звонки и игры (UDP) через него не пойдут.", 12f, C.WARN))
         }
-        if (type != 0) body.addView(vbox(8) {
-            addView(text("UDP — звонки, игры, быстрый YouTube", 12f, C.MUTED))
-            addView(segmented(listOf("Через прокси", "Не пускать"), if (noUdp) 1 else 0) { i -> noUdp = i == 1; fill() })
-            addView(text(
-                if (noUdp) "UDP через этот прокси блокируется: браузеры и YouTube сразу идут по TCP, звонки и игры не работают."
-                else "Если сайты грузятся с задержкой, звонки не идут или прокси банят — выберите «Не пускать»: " +
-                    "мобильные операторы часто режут UDP к прокси.",
-                12f, if (noUdp) C.WARN else C.MUTED))
-        })
-        if (settings.groups.size > 1) body.addView(vbox(8) {
+        if (type != 0) body.addView(checkRow("Блокировать UDP",
+            "Для серверов без UDP и если оператор режет UDP к прокси: UDP блокируется сразу и не уходит напрямую, " +
+                "браузеры и YouTube сразу идут по TCP. Звонки и игры через этот прокси не работают.", noUdp) { noUdp = !noUdp; fill() })
+        body.addView(vbox(8) {
             addView(text("Группа", 12f, C.MUTED))
-            addView(android.widget.HorizontalScrollView(context).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(hbox(8) { settings.groups.forEach { g -> addView(chip(g.name, g.id == groupId) { groupId = g.id; fill() }) } })
-            })
+            addView(groupChooser(groupId) { id -> groupId = id; fill() })
         })
         body.addView(hbox(10) {
             background = shape(C.SURFACE, 12, C.BORDER)

@@ -24,8 +24,7 @@ import android.widget.Toast
  */
 class MainActivity : Activity() {
     enum class Tab(val title: String, val icon: Int) {
-        HOME("Главная", R.drawable.ic_power),
-        PROXIES("Прокси", R.drawable.ic_server),
+        HOME("Выходы", R.drawable.ic_server),
         RULES("Правила", R.drawable.ic_grid),
         CONNECTIONS("Соединения", R.drawable.ic_activity),
         SETTINGS("Настройки", R.drawable.ic_sliders),
@@ -40,7 +39,11 @@ class MainActivity : Activity() {
 
     // Состояние разделов (не теряется при перерисовке).
     internal var proxyGroup: String? = null
-    internal var proxyQuery = ""
+    /** «Выходы»: поиск, фильтр (0 все, 1 отвечают, 2 не отвечают), выбранные до «Переключить» режим и выход. */
+    internal var homeQuery = ""
+    internal var homeFilter = 0
+    internal var draftMode: Mode? = null
+    internal var draftVpn: String? = null
     /** Итог «Проверить» / ход установки обновления (до закрытия окна). */
     internal var updateStatus: String? = null
     internal var rulesSites = false
@@ -90,6 +93,8 @@ class MainActivity : Activity() {
         render()
         // Раз в сутки, только пока окно открыто: нашлась новая версия — показать.
         Updater.maybeCheck(this) { if (form == null) render() }
+        // Включённый прокси не бывает «не проверен».
+        if (vpnOn()) checkActive(onlyUnchecked = true)
     }
 
     override fun onPause() {
@@ -132,7 +137,6 @@ class MainActivity : Activity() {
         content.removeAllViews()
         val v = form?.invoke() ?: when (tab) {
             Tab.HOME -> homeView()
-            Tab.PROXIES -> proxiesView()
             Tab.RULES -> rulesView()
             Tab.CONNECTIONS -> connectionsView()
             Tab.SETTINGS -> settingsView()
@@ -188,6 +192,7 @@ class MainActivity : Activity() {
         }
         Status.write(this, Status.State.OFF, "")
         TunnelService.start(this)
+        checkActive()
         ui.postDelayed({ render() }, 900)
     }
 

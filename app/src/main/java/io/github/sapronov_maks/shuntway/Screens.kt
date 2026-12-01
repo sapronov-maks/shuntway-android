@@ -20,12 +20,12 @@ import org.json.JSONObject
 
 private const val PAGE_PAD = 20
 
-private fun MainActivity.page(block: LinearLayout.() -> Unit): View = scroll(vbox(14) {
+internal fun MainActivity.page(block: LinearLayout.() -> Unit): View = scroll(vbox(14) {
     pad(PAGE_PAD, 20, PAGE_PAD, 24)
     block()
 })
 
-private fun MainActivity.title(s: String): View = text(s, 26f, bold = true)
+internal fun MainActivity.title(s: String): View = text(s, 26f, bold = true)
 
 // ---------- общие подписи ----------
 
@@ -59,321 +59,6 @@ internal fun MainActivity.targetPill(t: Target): View = when (t) {
     is Target.Via -> pill(targetLabel(t), C.OK_TEXT, C.OK_BG, 12f)
     Target.Block -> pill("Блок", C.WARN, C.WARN_BG, 12f)
     else -> pill(targetLabel(t), C.CHIP_TEXT, C.CHIP, 12f)
-}
-
-// ---------- Главная ----------
-
-internal fun MainActivity.homeView(): View {
-    val st = Status.read(this)
-    val on = st.state == Status.State.ON
-    val s = settings
-    val failing = control.state()?.optJSONArray("failing")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
-    // Выход или приложения не выбраны: VPN работает, но всё идёт напрямую — сказать под кнопкой.
-    val directNote = when {
-        !on -> null
-        s.mode.viaVpn && s.proxy(s.vpn) == null -> "Выход не выбран — пока всё идёт напрямую"
-        s.mode == Mode.SELECTED && s.sites.isEmpty() && s.apps.none { it.target is Target.Via || it.target == Target.Block } ->
-            "Приложения не выбраны — пока всё идёт напрямую"
-        else -> null
-    }
-    val ruleApps = s.apps.filter { it.target != Target.Default }
-    val mainExit = if (s.mode.viaVpn) s.proxy(s.vpn) else null
-    val badExit = when {
-        !on -> null
-        mainExit != null && mainExit.title in failing -> mainExit.title
-        s.mode == Mode.SELECTED -> failing.firstOrNull()
-        else -> null
-    }
-
-    return page {
-        Updater.pending(this@homeView)?.let { upd ->
-            addView(row({ open(MainActivity.Tab.SETTINGS) }) {
-                background = pressable(shape(0xFF10221A.toInt(), 14, C.ACCENT_LINE), 14)
-                addView(text("Доступна версия ${upd.name} — обновить в «Настройках»", 14f, C.ACCENT, bold = true), lp(0, WRAP_CONTENT, 1f))
-                addView(icon(R.drawable.ic_chevron, C.ACCENT, 18))
-            })
-        }
-        addView(hbox {
-            addView(text(getString(R.string.app_name), 15f, C.MUTED, bold = true), lp(0, WRAP_CONTENT, 1f))
-            addView(text(when (s.mode) {
-                Mode.ALL_VPN -> "Весь телефон в VPN"
-                Mode.ALL -> "Весь телефон в VPN · исключений: ${ruleApps.size}"
-                Mode.SELECTED -> "Приложений в VPN: ${ruleApps.count { it.target != Target.Direct }}"
-            }, 13f, C.MUTED))
-        })
-
-        // Кнопка и состояние
-        addView(card(24) {
-            gravity = Gravity.CENTER_HORIZONTAL
-            pad(20, 28, 20, 24)
-            val (ring, fill, fg) = when {
-                badExit != null -> Triple(C.WARN, C.WARN_BG, C.WARN)
-                on -> Triple(C.ACCENT, 0xFF10221A.toInt(), C.ACCENT)
-                else -> Triple(0xFF3A3E45.toInt(), 0xFF141619.toInt(), C.MUTED)
-            }
-            addView(FrameLayout(context).apply {
-                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(fill); setStroke(dp(2), ring) }
-                contentDescription = if (on) "Выключить VPN" else "Включить VPN"
-                addView(icon(R.drawable.ic_power, fg, 52), FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER))
-                setOnClickListener { if (on) stopVpn() else startVpn() }
-            }, LinearLayout.LayoutParams(dp(132), dp(132)).apply { gravity = Gravity.CENTER_HORIZONTAL })
-            addView(View(context), lp(MATCH_PARENT, dp(16)))
-            val head = when {
-                badExit != null -> "Прокси не отвечает"
-                on -> "Включено"
-                st.state == Status.State.ERROR -> "Не включилось"
-                else -> "Выключено"
-            }
-            addView(text(head, if (badExit != null) 22f else 24f, bold = true).apply { gravity = Gravity.CENTER }, lp())
-            val sub = when {
-                badExit != null -> "$badExit не отвечает.\nПриложения через него — без интернета, само ничего не переключается."
-                directNote != null -> directNote
-                on && s.mode.viaVpn -> "Весь телефон через ${mainExit?.title ?: "—"}"
-                on -> "Только выбранные приложения"
-                st.state == Status.State.ERROR -> st.text
-                else -> "Всё идёт напрямую"
-            }
-            addView(text(sub, 14f, when {
-                badExit != null || st.state == Status.State.ERROR -> C.CHIP_TEXT
-                directNote != null -> C.WARN_SOFT
-                else -> C.MUTED
-            })
-                .apply { gravity = Gravity.CENTER }, lp().apply { topMargin = dp(4) })
-            if (badExit != null) {
-                addView(hbox(8) {
-                    addView(plain("Проверить") { open(MainActivity.Tab.PROXIES); checkAll() }, lp(0, WRAP_CONTENT, 1f))
-                    addView(text("Сменить выход", 14f, 0xFF241806.toInt(), bold = true).apply {
-                        gravity = Gravity.CENTER
-                        minHeight = dp(44)
-                        background = pressable(shape(C.WARN, 12), 12)
-                        setOnClickListener {
-                            if (s.mode.viaVpn) exitPicker("Выход для всего телефона", s.vpn?.let { Target.Via(it) }, proxiesOnly = true) { t ->
-                                save(settings.copy(vpn = (t as Target.Via).proxyId)); render()
-                            } else { rulesSites = false; open(MainActivity.Tab.RULES) }
-                        }
-                    }, lp(0, WRAP_CONTENT, 1f))
-                }, lp().apply { topMargin = dp(16) })
-            }
-        })
-
-        addView(modePicker())
-
-        if (s.proxies.isEmpty()) {
-            addView(card {
-                addView(row({ open(MainActivity.Tab.PROXIES) }) {
-                    addView(vbox(3) {
-                        addView(text("Прокси ещё нет", 16f, bold = true))
-                        addView(text("Добавьте свои прокси: вставьте список или введите вручную", 13f, C.MUTED))
-                    }, lp(0, WRAP_CONTENT, 1f))
-                    addView(icon(R.drawable.ic_chevron, 0xFF6E747C.toInt(), 20))
-                })
-            })
-        } else if (s.mode.viaVpn) {
-            addView(card {
-                addView(row({ exitPicker("Выход для всего телефона", s.vpn?.let { Target.Via(it) }, proxiesOnly = true) { t ->
-                    save(settings.copy(vpn = (t as Target.Via).proxyId)); render()
-                } }) {
-                    addView(vbox(3) {
-                        addView(text("Выход для всего телефона", 12f, C.MUTED))
-                        if (mainExit == null) addView(text("Не выбран — нажмите", 16f, C.WARN, bold = true))
-                        else {
-                            addView(hbox(8) {
-                                addView(text(mainExit.title, 16f, bold = true))
-                                addView(pill(mainExit.kind.typeName))
-                            })
-                            addView(text(proxyLine(mainExit), 12f, if (badExit != null) C.WARN else C.MUTED, mono = true))
-                        }
-                    }, lp(0, WRAP_CONTENT, 1f))
-                    addView(icon(R.drawable.ic_chevron, 0xFF6E747C.toInt(), 20))
-                })
-            })
-        }
-
-        // Правила по приложениям — кратко («Всё через VPN» — правила не действуют, но сохранены)
-        val shown = if (s.mode == Mode.ALL) ruleApps else ruleApps.filter { it.target != Target.Direct }
-        if (!s.mode.rules) addView(text("В режиме «${s.mode.title}» правила приложений и сайтов не действуют — " +
-            "они сохранены и заработают в других режимах.", 12f, C.MUTED))
-        else addView(card {
-            addView(row({ rulesSites = false; open(MainActivity.Tab.RULES) }) {
-                addView(vbox(6) {
-                    addView(text(if (s.mode == Mode.ALL) "Исключения" else "Через VPN", 12f, C.MUTED))
-                    if (shown.isEmpty()) addView(text(
-                        if (s.mode == Mode.ALL) "Нет — все приложения через выход VPN" else "Нет — выберите приложения в «Правилах»",
-                        14f, C.MUTED))
-                    shown.take(3).forEach { a ->
-                        addView(text("${Apps.label(this@homeView, a.pkg)}  →  ${targetLabel(a.target)}", 14f))
-                    }
-                    if (shown.size > 3) addView(text("и ещё ${shown.size - 3} — все в «Правилах»", 14f, C.MUTED))
-                    if (s.sites.isNotEmpty()) addView(text("Правил сайтов: ${s.sites.size}", 14f, C.MUTED))
-                }, lp(0, WRAP_CONTENT, 1f))
-                addView(icon(R.drawable.ic_chevron, 0xFF6E747C.toInt(), 20))
-            })
-        })
-
-        if (s.mode == Mode.SELECTED && s.sites.isEmpty() && directNote == null)
-            addView(text("Остальные приложения идут напрямую, мимо VPN, — батарея на них не тратится.", 12f, C.MUTED))
-        if (s.sites.isNotEmpty() && s.mode.rules)
-            addView(text("Есть правила сайтов — через VPN идёт весь телефон, «напрямую» делает само приложение.", 12f, C.MUTED))
-        if (on && st.text.isNotEmpty()) addView(text(st.text, 12f, C.WARN_SOFT))
-    }
-}
-
-/** Выбор режима — три строки с пояснением (в три кнопки в ряд названия не помещаются). */
-private fun MainActivity.modePicker(): View = card {
-    Mode.entries.forEachIndexed { i, m ->
-        if (i > 0) addView(divider())
-        val on = settings.mode == m
-        addView(row({ if (!on) { save(settings.copy(mode = m)); render() } }) {
-            addView(FrameLayout(context).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setStroke(dp(2), if (on) C.ACCENT else C.RING_OFF)
-                }
-                if (on) addView(View(context).apply {
-                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(C.ACCENT) }
-                }, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.CENTER))
-            }, LinearLayout.LayoutParams(dp(20), dp(20)))
-            addView(vbox(2) {
-                addView(text(m.title, 15f, if (on) C.TEXT else C.CHIP_TEXT, bold = on))
-                addView(text(m.note, 12f, C.MUTED))
-            }, lp(0, WRAP_CONTENT, 1f))
-            contentDescription = "Режим: ${m.title}"
-        })
-    }
-}
-
-// ---------- Прокси ----------
-
-internal fun MainActivity.proxiesView(): View {
-    val s = settings
-    val group = s.groups.firstOrNull { it.id == proxyGroup } ?: s.groups.firstOrNull()
-    proxyGroup = group?.id
-    return page {
-        addView(hbox(8) {
-            addView(title("Прокси"), lp(0, WRAP_CONTENT, 1f))
-            addView(hbox(8) {
-                background = pressable(shape(C.SURFACE, 12, C.BORDER), 12)
-                pad(14, 0)
-                minimumHeight = dp(44)
-                addView(icon(R.drawable.ic_paste, C.TEXT, 18))
-                addView(text("Вставить", 14f, bold = true))
-                setOnClickListener { pasteSheet() }
-            }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)))
-            addView(iconButton(R.drawable.ic_plus, "Добавить прокси вручную") { form = { proxyEditView(null) }; render() })
-        })
-
-        addView(android.widget.HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(hbox(8) {
-                s.groups.forEach { g ->
-                    addView(chip("${g.name} · ${g.proxies.size}", g.id == group?.id) { proxyGroup = g.id; render() }.apply {
-                        setOnLongClickListener { groupMenu(g); true }
-                    })
-                }
-                addView(chip("+", false) {
-                    ask("Новая группа", "", "Создать") { name ->
-                        if (name.isNotEmpty()) {
-                            val g = Group("g" + Ids.next(), name, emptyList())
-                            save(settings.copy(groups = settings.groups + g), reload = false)
-                            proxyGroup = g.id
-                            render()
-                        }
-                    }
-                }.apply { contentDescription = "Новая группа" })
-            })
-        })
-
-        if (group == null || group.proxies.isEmpty()) {
-            addView(text(
-                if (group == null) "Прокси ещё нет. «Вставить» — список строк или ссылок, «+» — ввести вручную."
-                else "В группе «${group.name}» пока нет прокси.", 14f, C.MUTED))
-            return@page
-        }
-
-        addView(soft("Проверить все", R.drawable.ic_refresh) { checkAll() })
-
-        // Много прокси — поиск по имени, адресу, IP, стране; список перестраивается на месте (поле не теряет фокус).
-        val listBox = vbox()
-        val many = group.proxies.size > 8
-        if (many) addView(field(proxyQuery, "Поиск: имя, адрес, IP, страна").apply {
-            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
-            compoundDrawablePadding = dp(10)
-            compoundDrawableTintList = android.content.res.ColorStateList.valueOf(C.MUTED)
-            background = shape(C.SURFACE, 12, C.BORDER)
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun afterTextChanged(e: Editable?) { proxyQuery = e.toString(); proxyRows(group, listBox) }
-            })
-        })
-        addView(card { addView(listBox) })
-        proxyRows(group, listBox)
-        addView(text("Нажмите на прокси, чтобы включить его для всего телефона или приложения. " +
-            "Проверка — только кнопкой: отклик, выходной IP и страна; сами по себе прокси не проверяются.", 12f, C.MUTED))
-    }
-}
-
-/** Строки прокси группы (с поиском [MainActivity.proxyQuery]); не больше 200 сразу. */
-private fun MainActivity.proxyRows(group: Group, box: LinearLayout) = with(box) {
-    removeAllViews()
-    val s = settings
-    val q = proxyQuery.trim().lowercase()
-    val items = group.proxies.filter { p ->
-        q.isEmpty() || listOf(p.title, p.kind.address, p.kind.typeName, p.check?.ip.orEmpty(), p.check?.country.orEmpty(),
-            Checker.country(p.check?.country.orEmpty())).any { it.lowercase().contains(q) }
-    }
-    if (items.isEmpty()) addView(text("Ничего не найдено", 14f, C.MUTED).apply { pad(14, 14) })
-    items.take(200).forEachIndexed { i, p ->
-                if (i > 0) addView(divider())
-                addView(hbox(4) {
-                    pad(14, 6, 4, 6)
-                    addView(hbox(12) {
-                        minimumHeight = dp(44)
-                        background = pressable(android.graphics.drawable.ColorDrawable(0), 0)
-                        // Нажатие — включить (весь телефон / приложение), проверить, изменить; долгое — сразу изменить.
-                        setOnClickListener { useSheet(p) }
-                        setOnLongClickListener { form = { proxyEditView(p) }; render(); true }
-                        addView(dot(if (p.id in checking) C.MUTED else proxyDot(p)))
-                        addView(vbox(3) {
-                            addView(hbox(8) {
-                                addView(text(p.title, 15f, bold = true, lines = 1))
-                                addView(pill(p.kind.typeName))
-                                if (s.mode.viaVpn && s.vpn == p.id) addView(pill("выход", C.OK_TEXT, C.OK_BG))
-                                if (!p.udp) addView(pill("без UDP", C.WARN, 0xFF2A2213.toInt()))
-                            })
-                            addView(text(if (p.id in checking) "проверка…" else proxyLine(p), 12f, C.MUTED, mono = true, lines = 1))
-                        }, lp(0, WRAP_CONTENT, 1f))
-                    }, lp(0, WRAP_CONTENT, 1f))
-                    addView(FrameLayout(context).apply {
-                        contentDescription = "Проверить ${p.title}"
-                        background = pressable(android.graphics.drawable.ColorDrawable(0), 22)
-                        addView(icon(R.drawable.ic_refresh, C.MUTED, 18), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
-                        setOnClickListener { checkProxies(listOf(p)) }
-                    }, LinearLayout.LayoutParams(dp(44), dp(44)))
-                })
-    }
-    if (items.size > 200) addView(text("Показаны 200 из ${items.size} — уточните поиск", 13f, C.MUTED).apply { pad(14, 14) })
-}
-
-private fun MainActivity.groupMenu(g: Group) {
-    android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-        .setTitle(g.name)
-        .setItems(arrayOf("Переименовать", "Удалить группу")) { _, which ->
-            if (which == 0) ask("Название группы", g.name, "Сохранить") { n ->
-                if (n.isNotEmpty()) { save(settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(name = n) else it }), reload = false); render() }
-            } else confirm("Удалить «${g.name}»?", "Удалятся и прокси в ней (${g.proxies.size}); правила на них станут «по умолчанию».", "Удалить") {
-                var s = settings
-                g.proxies.forEach { s = s.withoutProxy(it.id) }
-                save(s.copy(groups = s.groups.filter { it.id != g.id }))
-                proxyGroup = null
-                render()
-            }
-        }.show()
-}
-
-internal fun MainActivity.checkAll() {
-    val g = settings.groups.firstOrNull { it.id == proxyGroup } ?: settings.groups.firstOrNull() ?: return
-    checkProxies(g.proxies)
 }
 
 /** Проверка порциями по 8 — в фоне, только по кнопке. */
@@ -651,7 +336,35 @@ internal fun MainActivity.settingsView(): View = page {
     })
     addView(text("Новая версия ищется раз в сутки, когда открываете приложение, или кнопкой «Проверить». " +
         "Ставится только кнопкой «Обновить», прокси и настройки сохраняются. Других фоновых дел нет: " +
-        "прокси сами не проверяются, соединения не держатся, пока нет трафика.", 12f, C.MUTED))
+        "прокси проверяются только кнопкой и при включении или «Переключить», соединения не держатся, пока нет трафика.", 12f, C.MUTED))
+
+    // Как на ПК: «Поддержать» и нижняя строка с версией и ссылкой на GitHub.
+    addView(section("Проект"))
+    addView(card {
+        addView(row({ openLink(SUPPORT_URL) }) {
+            addView(vbox(2) {
+                addView(text("Поддержать проект", 15f, bold = true))
+                addView(text("Shuntway бесплатная, без рекламы и телеметрии. Если пригодилась — картой или криптовалютой.",
+                    12f, C.MUTED))
+            }, lp(0, WRAP_CONTENT, 1f))
+            addView(icon(R.drawable.ic_external, 0xFF6E747C.toInt(), 18))
+        })
+        addView(divider())
+        addView(row({ openLink(REPO_URL) }) {
+            addView(text("Исходный код — GitHub", 15f), lp(0, WRAP_CONTENT, 1f))
+            addView(icon(R.drawable.ic_external, 0xFF6E747C.toInt(), 18))
+        })
+    })
+    addView(text("Shuntway ${BuildConfig.VERSION_NAME} · © 2026 Sapronov-Maks", 12f, C.FAINT).apply { gravity = Gravity.CENTER },
+        lp().apply { topMargin = dp(4) })
+}
+
+private const val SUPPORT_URL = "https://sapronov-maks.github.io/shuntway/support.html"
+private const val REPO_URL = "https://github.com/sapronov-maks/shuntway-android"
+
+private fun MainActivity.openLink(url: String) {
+    runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+        .onFailure { toast("Не открылось: $url") }
 }
 
 private fun MainActivity.lastCheckText(): String {
@@ -750,8 +463,8 @@ internal fun MainActivity.firstRunView(): View = vbox {
             }, lp(0, WRAP_CONTENT, 1f))
         }
         addView(step("1", true, "Разрешить VPN", "Кнопка внизу. Android спросит «Запрос на подключение» — нажмите «OK». Один раз."))
-        addView(step("2", false, "Добавить прокси", "Раздел «Прокси» → «Вставить»: ссылки или строки, по одной в строке."))
-        addView(step("3", false, "Включить", "Нажмите на прокси → «Весь телефон через него». Или выберите приложения."))
+        addView(step("2", false, "Добавить прокси", "«Выходы» → «Добавить прокси»: ссылки или строки, по одной в строке."))
+        addView(step("3", false, "Включить", "Нажмите на прокси — он станет выходом, — затем «Выключено» вверху, чтобы включить."))
         addView(text("Одновременно на Android работает один VPN: пока включён ${getString(R.string.app_name)}, другой (например, Happ) " +
             "выключается. Удалять его не нужно.", 13f, C.WARN_SOFT).apply { background = shape(C.WARN_BG, 12, C.WARN_LINE); pad(14, 12) })
     }), lp(MATCH_PARENT, 0, 1f))
