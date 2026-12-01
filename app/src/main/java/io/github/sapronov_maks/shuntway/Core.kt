@@ -104,17 +104,22 @@ object Core {
     private fun outbound(tag: String, k: ProxyKind): JSONObject {
         if (k is ProxyKind.XrayRaw) return JSONObject(k.outbound).put("tag", tag)
         val v = (k as ProxyKind.VlessKind).v
-        val network = v.network.ifEmpty { "tcp" }
-        val user = JSONObject().put("id", v.id).put("encryption", "none")
+        val network = v.network.ifEmpty { "tcp" }.let { if (it == "raw") "tcp" else it }
+        val user = JSONObject().put("id", v.id).put("encryption", v.encryption.ifEmpty { "none" })
         if (v.flow.isNotEmpty()) user.put("flow", v.flow)
         val stream = JSONObject().put("network", network).put("security", v.security.ifEmpty { "none" })
         when (v.security) {
             "reality" -> stream.put("realitySettings", JSONObject().put("serverName", v.sni)
                 .put("fingerprint", v.fingerprint.ifEmpty { "chrome" }).put("publicKey", v.publicKey)
-                .put("shortId", v.shortId).put("spiderX", v.spiderX))
+                .put("shortId", v.shortId).put("spiderX", v.spiderX).apply {
+                    if (v.pqv.isNotEmpty()) put("mldsa65Verify", v.pqv)
+                })
             "tls" -> stream.put("tlsSettings", JSONObject().put("serverName", v.sni).apply {
                 if (v.fingerprint.isNotEmpty()) put("fingerprint", v.fingerprint)
                 if (v.alpn.isNotEmpty()) put("alpn", JSONArray(v.alpn.split(',')))
+                if (v.ech.isNotEmpty()) put("echConfigList", v.ech)
+                if (v.pcs.isNotEmpty()) put("pinnedPeerCertSha256", v.pcs)
+                if (v.vcn.isNotEmpty()) put("verifyPeerCertByName", v.vcn)
             })
         }
         when (network) {
@@ -125,7 +130,11 @@ object Core {
                 if (v.extra.isNotEmpty()) put("extra", JSONObject(v.extra))
             })
             "ws" -> stream.put("wsSettings", JSONObject().put("path", v.path).put("host", v.host))
-            "grpc" -> stream.put("grpcSettings", JSONObject().put("serviceName", v.path))
+            "httpupgrade" -> stream.put("httpupgradeSettings", JSONObject().put("path", v.path).put("host", v.host))
+            "grpc" -> stream.put("grpcSettings", JSONObject().put("serviceName", v.path).apply {
+                if (v.authority.isNotEmpty()) put("authority", v.authority)
+                if (v.mode == "multi") put("multiMode", true)
+            })
         }
         return JSONObject().apply {
             put("tag", tag)

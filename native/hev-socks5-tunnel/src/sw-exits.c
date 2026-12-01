@@ -58,8 +58,16 @@ struct _XaSite
     int exit_id;
 };
 
+typedef struct
+{
+    int n;
+    volatile int cur;
+    int cands[SW_AUTO_CANDS];
+} SwAuto;
+
 static SwExit exits[SW_MAX_EXITS];
 static volatile int fails[SW_MAX_EXITS];
+static SwAuto autos[SW_MAX_AUTO];
 static SwSite sites[SW_MAX_SITES];
 static int n_sites;
 static int single = -1;
@@ -95,6 +103,38 @@ sw_exits_clear (void)
     single = -1;
     direct_wanted = 0;
     memset ((void *)fails, 0, sizeof (fails));
+    memset ((void *)autos, 0, sizeof (autos));
+}
+
+int
+sw_exits_set_auto (int id, int idx, const int *ids, int n)
+{
+    int i;
+
+    if (id < 0 || id >= SW_EXIT_DIRECT_ID || idx < 0 || idx >= SW_MAX_AUTO)
+        return -1;
+    if (n < 1 || n > SW_AUTO_CANDS)
+        return -1;
+    for (i = 0; i < n; i++)
+        if (ids[i] < 0 || ids[i] >= SW_EXIT_DIRECT_ID ||
+            exits[ids[i]].type == SW_EXIT_AUTO)
+            return -1;
+
+    exit_free (&exits[id]);
+    exits[id].type = SW_EXIT_AUTO;
+    exits[id].auto_idx = idx;
+    autos[idx].n = n;
+    autos[idx].cur = 0;
+    memcpy (autos[idx].cands, ids, n * sizeof (int));
+    return 0;
+}
+
+int
+sw_exits_auto_current (int idx)
+{
+    if (idx < 0 || idx >= SW_MAX_AUTO || autos[idx].n < 1)
+        return -1;
+    return autos[idx].cands[autos[idx].cur];
 }
 
 int
@@ -445,6 +485,20 @@ sw_exits_report (const SwExit *exit, int ok)
         fails[id] = 0;
     else if (fails[id] < 1000000)
         fails[id]++;
+
+    /* «Авто»: текущий кандидат перестал отвечать — дальше по списку (по кругу).
+     * Следующий начинает с чистого счёта, чтобы не перескочить сразу. */
+    if (!ok && fails[id] >= SW_AUTO_FAILS) {
+        int i;
+        for (i = 0; i < SW_MAX_AUTO; i++) {
+            SwAuto *a = &autos[i];
+            if (a->n > 1 && a->cands[a->cur] == id) {
+                a->cur = (a->cur + 1) % a->n;
+                fails[a->cands[a->cur]] = 0;
+                LOG_I ("auto %d: exit %d failed, next %d", i, id, a->cands[a->cur]);
+            }
+        }
+    }
 }
 
 void
@@ -485,6 +539,13 @@ sw_exits_route (int proto, const struct sockaddr *src,
         return NULL;
 
     e = &exits[id];
+    /* «Авто» — в текущего кандидата группы. */
+    if (e->type == SW_EXIT_AUTO) {
+        SwAuto *a = &autos[e->auto_idx];
+        if (a->n < 1)
+            return NULL;
+        e = &exits[a->cands[a->cur]];
+    }
     if (e->type == SW_EXIT_BLOCK || !e->srv.addr[0])
         return NULL;
 

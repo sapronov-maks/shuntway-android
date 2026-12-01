@@ -19,6 +19,11 @@
 /* Последняя строка таблицы — «напрямую» (адрес задаёт sw-direct.c). */
 #define SW_EXIT_DIRECT_ID (SW_MAX_EXITS - 1)
 #define SW_MAX_SITES 4096
+/* «Авто»: до 8 групп, в каждой до 16 серверов-кандидатов (лучшие по последней проверке). */
+#define SW_MAX_AUTO 8
+#define SW_AUTO_CANDS 16
+/* Сколько неудачных подключений подряд — и «Авто» переходит на следующий сервер. */
+#define SW_AUTO_FAILS 3
 
 typedef enum
 {
@@ -28,6 +33,11 @@ typedef enum
     /* SOCKS5 только для TCP: UDP через него не пускается (блок), если
      * провайдер режет UDP к прокси — приложения сразу уходят на TCP. */
     SW_EXIT_SOCKS5_TCP = 3,
+    /* «Авто — лучший из группы»: строка таблицы — указатель на группу кандидатов
+     * (sw_exits_set_auto); соединение идёт в текущего кандидата, а при
+     * SW_AUTO_FAILS неудачах подряд текущим становится следующий — без проверок
+     * в фоне и лишнего трафика. */
+    SW_EXIT_AUTO = 4,
 } SwExitType;
 
 typedef struct _XaExit SwExit;
@@ -35,6 +45,8 @@ typedef struct _XaExit SwExit;
 struct _XaExit
 {
     SwExitType type;
+    /* Для SW_EXIT_AUTO — номер группы «Авто». */
+    int auto_idx;
     /* Адрес, порт, логин, пароль выхода; остальные поля — как в общем конфиге. */
     HevConfigServer srv;
 };
@@ -56,6 +68,13 @@ typedef int (*SwRouteFunc) (int proto, const struct sockaddr *src,
 void sw_exits_clear (void);
 int sw_exits_set (int id, int type, const char *addr, int port,
                   const char *user, const char *pass);
+
+/* «Авто»: строка id таблицы — группа idx с кандидатами ids[0..n) (номера строк
+ * таблицы, по порядку: лучший первым). */
+int sw_exits_set_auto (int id, int idx, const int *ids, int n);
+
+/* Текущий кандидат группы «Авто» (номер строки таблицы) или -1. */
+int sw_exits_auto_current (int idx);
 
 /* Все приложения в VPN идут в один выход — спрашивать Android не нужно. */
 void sw_exits_set_single (int id);

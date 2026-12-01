@@ -71,6 +71,9 @@ static jboolean native_add_site (JNIEnv *env, jclass klass, jstring pattern,
                                  jint id);
 static void native_set_watch (JNIEnv *env, jclass klass, jboolean on);
 static jintArray native_fails (JNIEnv *env, jclass klass);
+static jboolean native_set_auto (JNIEnv *env, jclass klass, jint id, jint idx,
+                                 jintArray ids);
+static jint native_auto_current (JNIEnv *env, jclass klass, jint idx);
 
 static JNINativeMethod native_methods[] = {
     { "start", "(Ljava/lang/String;I)Z", (void *)native_start },
@@ -86,6 +89,8 @@ static JNINativeMethod native_methods[] = {
     { "addSite", "(Ljava/lang/String;I)Z", (void *)native_add_site },
     { "setWatch", "(Z)V", (void *)native_set_watch },
     { "fails", "()[I", (void *)native_fails },
+    { "setAuto", "(II[I)Z", (void *)native_set_auto },
+    { "autoCurrent", "(I)I", (void *)native_auto_current },
 };
 
 static void
@@ -444,6 +449,36 @@ native_fails (JNIEnv *env, jclass klass)
     if (res)
         (*env)->SetIntArrayRegion (env, res, 0, SW_MAX_EXITS, buf);
     return res;
+}
+
+/* shuntway: «Авто» — строка id таблицы, группа idx, кандидаты ids (лучший первым). */
+static jboolean
+native_set_auto (JNIEnv *env, jclass klass, jint id, jint idx, jintArray ids)
+{
+    int buf[SW_AUTO_CANDS];
+    jint tmp[SW_AUTO_CANDS];
+    jsize n;
+    int i, res = -1;
+
+    n = (*env)->GetArrayLength (env, ids);
+    if (n < 1 || n > SW_AUTO_CANDS)
+        return JNI_FALSE;
+    (*env)->GetIntArrayRegion (env, ids, 0, n, tmp);
+    for (i = 0; i < n; i++)
+        buf[i] = tmp[i];
+
+    pthread_mutex_lock (&mutex);
+    if (tunnel_stopped ())
+        res = sw_exits_set_auto (id, idx, buf, n);
+    pthread_mutex_unlock (&mutex);
+    return res == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+/* shuntway: текущий кандидат «Авто» (может смениться при сбоях) или -1. */
+static jint
+native_auto_current (JNIEnv *env, jclass klass, jint idx)
+{
+    return sw_exits_auto_current (idx);
 }
 
 #endif /* ANDROID */

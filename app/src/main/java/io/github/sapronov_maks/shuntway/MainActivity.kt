@@ -46,6 +46,8 @@ class MainActivity : Activity() {
     internal var draftVpn: String? = null
     /** Подписки, которые сейчас скачиваются. */
     internal val subsUpdating = HashSet<String>()
+    /** «Авто»: id выхода «Авто» → какой прокси сейчас (у службы VPN). */
+    internal var autoNow: Map<String, String> = emptyMap()
     /** Итог «Проверить» / ход установки обновления (до закрытия окна). */
     internal var updateStatus: String? = null
     internal var rulesSites = false
@@ -221,8 +223,6 @@ class MainActivity : Activity() {
                 } else toast("Без разрешения VPN приложение не работает")
                 pendingStart = false
                 FirstRun.done(this)
-                // Уведомление (значок, пока VPN включён) — после окна VPN, а не одновременно с ним.
-                askNotifications()
                 render()
             }
             REQ_EXPORT -> if (resultCode == RESULT_OK) data?.data?.let { Backup.export(this, it) }

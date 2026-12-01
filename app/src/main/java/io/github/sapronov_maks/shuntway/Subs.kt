@@ -50,7 +50,7 @@ object Subs {
     private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
 
     class Server(val key: String, val kind: ProxyKind)
-    class Section(val name: String, val servers: List<Server>, var dupOf: Int? = null)
+    class Section(val name: String, val servers: List<Server>, var dupOf: Int? = null, val balancer: Boolean = false)
     class Fetched(val sections: List<Section>, val info: SubInfo, val skipped: Int)
 
     /** Скачать и разобрать (не в главном потоке). Ошибка — исключение с текстом для пользователя. */
@@ -174,7 +174,8 @@ object Subs {
                 keys += key
                 servers += Server(key, kind)
             }
-            out += Section(name, servers)
+            val balancer = (c.optJSONObject("routing")?.optJSONArray("balancers")?.length() ?: 0) > 0 && servers.size >= 2
+            out += Section(name, servers, balancer = balancer)
         }
         return out to skipped
     }
@@ -247,8 +248,10 @@ object Subs {
                 }
             }
             val name = prev?.name ?: sec.name
+            // Провайдер даёт автовыбор — «Авто» сразу включён (пользователь может выключить; обновление не трогает).
             fresh += Group(gid, name, proxies, sub = subId, section = sec.name,
-                sameAs = sec.dupOf?.let { f.sections[it].name }.orEmpty())
+                sameAs = sec.dupOf?.let { f.sections[it].name }.orEmpty(),
+                auto = prev?.auto ?: sec.balancer, autoPick = prev?.autoPick.orEmpty())
         }
         // Пропавшие серверы с правилами — серыми в своей группе (или в прежней, если пропал раздел).
         for (og in old) for (p in og.proxies) {
@@ -269,7 +272,7 @@ object Subs {
     /** Убрать подписку и её группы; правила на её серверы станут «по умолчанию». */
     fun remove(s: Settings, subId: String): Settings {
         var out = s
-        s.groups.filter { it.sub == subId }.flatMap { it.proxies }.forEach { out = out.withoutProxy(it.id) }
-        return out.copy(groups = out.groups.filter { it.sub != subId }, subs = out.subs.filter { it.id != subId })
+        s.groups.filter { it.sub == subId }.forEach { out = out.withoutGroup(it) }
+        return out.copy(subs = out.subs.filter { it.id != subId })
     }
 }

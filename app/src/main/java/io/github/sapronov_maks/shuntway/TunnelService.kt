@@ -65,7 +65,7 @@ class TunnelService : VpnService() {
             else -> {
                 // Включение, перечитать настройки или перезапуск системой (после закрытия службы, «Постоянный VPN»).
                 try {
-                    startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+                    startForeground(1, notification(Store.load(this).notifyIcon), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
                 } catch (e: Exception) {
                     // Перезапуск из фона Android может не разрешить — без падения, честно «выключено».
                     Journal.add(this, true, "Android не дал снова включить VPN после закрытия службы")
@@ -132,8 +132,10 @@ class TunnelService : VpnService() {
 
         Native.clearExits()
         p.exits.forEachIndexed { i, e ->
+            if (e.type == Native.EXIT_AUTO) return@forEachIndexed
             if (!Native.setExit(i, e.type, e.address, e.port, e.user, e.pass)) return "Неверный прокси «${e.label}»"
         }
+        for (a in p.autos) if (!Native.setAuto(a.exit, a.idx, a.cands)) return "Не задалось «${p.exits[a.exit].label}»"
         Native.setDirect(p.direct)
         for ((pattern, id) in p.sites) Native.addSite(pattern, id)
         Native.setSingle(p.single)
@@ -182,6 +184,13 @@ class TunnelService : VpnService() {
             labels.forEachIndexed { i, label -> if (i < f.size && f[i] >= 3) bad.put(label) }
             o.put("failing", bad)
             o.put("xray", Core.running)
+            // «Авто»: какой сервер сейчас (C мог перейти на следующий при сбоях).
+            val autos = JSONObject()
+            p.autos.forEach { a ->
+                val cur = Native.autoCurrent(a.idx)
+                if (cur in p.exits.indices) autos.put(a.autoId, p.exits[cur].proxyId)
+            }
+            o.put("autos", autos)
         }
         return o
     }
@@ -203,15 +212,28 @@ class TunnelService : VpnService() {
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
-    private fun notification(): Notification {
+    /**
+     * Уведомление службы (Android требует его у службы VPN). Значок в шторке — только если пользователь включил
+     * («Настройки»); иначе канал с наименьшей важностью: без значка в строке состояния, внизу шторки свёрнуто.
+     * Значок-ключ VPN Android показывает сам в любом случае.
+     */
+    private fun notification(icon: Boolean): Notification {
+        val channel = if (icon) CHANNEL else CHANNEL_QUIET
         val nm = getSystemService(NotificationManager::class.java)
+        // Со значком — обычная важность, но без звука и вибрации (тихие уведомления многие прошивки в строке
+        // состояния не показывают); без значка — наименьшая (Android поднимает её до «тихой»).
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, getString(R.string.channel_vpn), NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(channel, getString(R.string.channel_vpn),
+                if (icon) NotificationManager.IMPORTANCE_DEFAULT else NotificationManager.IMPORTANCE_MIN).apply {
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+            }
         )
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
-        return Notification.Builder(this, CHANNEL)
+        return Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_vpn)
             .setContentTitle(getString(R.string.vpn_on))
             .setContentIntent(open)
@@ -225,7 +247,8 @@ class TunnelService : VpnService() {
         const val CODE_STATE = Binder.FIRST_CALL_TRANSACTION
         const val CODE_WATCH = Binder.FIRST_CALL_TRANSACTION + 1
         const val CODE_DRAIN = Binder.FIRST_CALL_TRANSACTION + 2
-        private const val CHANNEL = "vpn"
+        private const val CHANNEL = "vpn_icon"
+        private const val CHANNEL_QUIET = "vpn_quiet"
         private const val MTU = 8500
         private const val TUN_IP4 = "198.18.0.1"
         private const val TUN_IP6 = "fc00::1"

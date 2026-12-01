@@ -58,6 +58,16 @@ data class Vless(
     /** Доп. настройки XHTTP из ссылки (`extra`, объект JSON текстом): лимиты XMUX и пр. Xray получает их как есть
      *  (`xhttpSettings.extra`). Только для XHTTP; нет — пусто. */
     val extra: String = "",
+    /** VLESS encryption (none или mlkem768x25519plus…), как на ПК. */
+    val encryption: String = "",
+    /** Reality ML-DSA-65 (pqv=). */
+    val pqv: String = "",
+    /** TLS: ECH (echConfigList), pinnedPeerCertSha256 (pcs=), verifyPeerCertByName (vcn=). */
+    val ech: String = "",
+    val pcs: String = "",
+    val vcn: String = "",
+    /** gRPC authority. */
+    val authority: String = "",
 )
 
 sealed class ProxyKind {
@@ -149,7 +159,29 @@ data class Proxy(val id: String, val name: String, val kind: ProxyKind, val chec
  * раздел с тем же набором серверов, который выше по списку, — у провайдера «Резервные» и т. п.).
  */
 data class Group(val id: String, val name: String, val proxies: List<Proxy>,
-                 val sub: String = "", val section: String = "", val sameAs: String = "")
+                 val sub: String = "", val section: String = "", val sameAs: String = "",
+                 /** «Автовыбор»: у группы есть выход «Авто — лучший из группы» (id — [AUTO] + id группы). */
+                 val auto: Boolean = false,
+                 /** Лучший по последней проверке группы — с него «Авто» начинает. */
+                 val autoPick: String = "") {
+    val autoId: String get() = AUTO + id
+
+    /**
+     * Кандидаты «Авто» по порядку: выбранный при последней проверке (если отвечал), затем отвечавшие — по
+     * отклику, не проверенные, не ответившие. Пропавшие из подписки — нет.
+     */
+    fun autoCandidates(): List<Proxy> {
+        val live = proxies.filter { !it.gone }
+        val pick = live.firstOrNull { it.id == autoPick && it.check?.ok != false }
+        val ok = live.filter { it.check?.ok == true && it !== pick }.sortedBy { it.check!!.ms }
+        val none = live.filter { it.check == null && it !== pick }
+        val bad = live.filter { it.check?.ok == false }
+        return listOfNotNull(pick) + ok + none + bad
+    }
+}
+
+/** Приставка id выхода «Авто» группы (как `auto-` на ПК). */
+const val AUTO = "auto-"
 
 /** Как часто обновлять подписку: как просит провайдер, раз в N часов, только вручную. */
 data class Every(val how: String = "provider", val hours: Int = 0)
@@ -232,6 +264,8 @@ data class Settings(
     /** Выход VPN для режима «Весь телефон» (id прокси). */
     val vpn: String? = null,
     val subs: List<Subscription> = emptyList(),
+    /** Показывать значок VPN в шторке (уведомление службы). По умолчанию — нет (решение пользователя 01.12). */
+    val notifyIcon: Boolean = false,
 ) {
     val proxies: List<Proxy> get() = groups.flatMap { it.proxies }
 
@@ -239,6 +273,24 @@ data class Settings(
         if (id == null) null else groups.firstNotNullOfOrNull { g -> g.proxies.firstOrNull { it.id == id } }
 
     fun groupOf(id: String): Group? = groups.firstOrNull { g -> g.proxies.any { it.id == id } }
+
+    /** Группа выхода «Авто» по его id (если автовыбор у неё включён). */
+    fun autoGroup(id: String?): Group? =
+        if (id == null || !id.startsWith(AUTO)) null else groups.firstOrNull { it.auto && it.autoId == id }
+
+    /** Есть ли такой выход: прокси или «Авто» группы. */
+    fun exitExists(id: String?): Boolean = proxy(id) != null || autoGroup(id) != null
+
+    /** Название выхода для окна: прокси или «Авто — группа». */
+    fun exitTitle(id: String?): String? = proxy(id)?.title ?: autoGroup(id)?.let { "Авто — ${it.name}" }
+
+    /** Убрать группу: её прокси и её «Авто» из правил (станут «по умолчанию»). */
+    fun withoutGroup(g: Group): Settings {
+        var s = this
+        g.proxies.forEach { s = s.withoutProxy(it.id) }
+        s = s.withoutProxy(g.autoId)
+        return s.copy(groups = s.groups.filter { it.id != g.id })
+    }
 
     fun appTarget(pkg: String): Target = apps.firstOrNull { it.pkg == pkg }?.target ?: Target.Default
 
@@ -277,6 +329,7 @@ data class Settings(
         put("mode", mode.key)
         vpn?.let { put("vpn", it) }
         if (subs.isNotEmpty()) put("subs", JSONArray().apply { subs.forEach { put(subJson(it)) } })
+        if (notifyIcon) put("notify_icon", true)
     }
 
     companion object {
@@ -293,6 +346,7 @@ data class Settings(
             mode = Mode.of(o.optString("mode")),
             vpn = o.optString("vpn").ifEmpty { null },
             subs = o.optJSONArray("subs").objects().mapNotNull(::sub),
+            notifyIcon = o.optBoolean("notify_icon"),
         )
 
         /** Подписка — те же ключи, что в настройках Windows-версии (`subs`). */
@@ -350,6 +404,8 @@ data class Settings(
             sub = o.optString("sub"),
             section = o.optString("section"),
             sameAs = o.optString("same_as"),
+            auto = o.optBoolean("auto"),
+            autoPick = o.optJSONObject("autosel")?.optString("pick").orEmpty(),
         )
 
         /** Прокси из JSON (как в файле настроек); для передачи в `:check`. */
@@ -369,6 +425,8 @@ data class Settings(
                         shortId = k.optString("short_id"), spiderX = k.optString("spider_x"),
                         path = k.optString("path"), host = k.optString("host"), mode = k.optString("mode"),
                         alpn = k.optString("alpn"), extra = k.optJSONObject("extra")?.toString() ?: "",
+                        encryption = k.optString("encryption"), pqv = k.optString("pqv"), ech = k.optString("ech"),
+                        pcs = k.optString("pcs"), vcn = k.optString("vcn"), authority = k.optString("authority"),
                     )
                 )
                 "xray" -> ProxyKind.XrayRaw(k.optJSONObject("outbound")?.toString() ?: return null)
@@ -408,6 +466,8 @@ data class Settings(
             if (g.sub.isNotEmpty()) put("sub", g.sub)
             if (g.section.isNotEmpty()) put("section", g.section)
             if (g.sameAs.isNotEmpty()) put("same_as", g.sameAs)
+            if (g.auto) put("auto", true)
+            if (g.autoPick.isNotEmpty()) put("autosel", JSONObject().put("pick", g.autoPick))
         }
 
         fun proxyJson(p: Proxy) = JSONObject().apply {
@@ -433,6 +493,8 @@ data class Settings(
                 put("spider_x", v.spiderX); put("path", v.path); put("host", v.host); put("mode", v.mode)
                 put("alpn", v.alpn)
                 if (v.extra.isNotEmpty()) put("extra", JSONObject(v.extra))
+                for ((key, value) in listOf("encryption" to v.encryption, "pqv" to v.pqv, "ech" to v.ech, "pcs" to v.pcs,
+                    "vcn" to v.vcn, "authority" to v.authority)) if (value.isNotEmpty()) put(key, value)
             }
             is ProxyKind.XrayRaw -> JSONObject().put("type", "xray").put("outbound", JSONObject(k.outbound))
         }

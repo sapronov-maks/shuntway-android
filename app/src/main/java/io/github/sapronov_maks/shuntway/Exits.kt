@@ -48,7 +48,7 @@ internal fun Settings.usedProxies(): List<Proxy> {
         apps.forEach { (it.target as? Target.Via)?.let { t -> ids += t.proxyId } }
         sites.forEach { (it.target as? Target.Via)?.let { t -> ids += t.proxyId } }
     }
-    return ids.mapNotNull { proxy(it) }
+    return ids.flatMap { id -> autoGroup(id)?.proxies?.filter { !it.gone } ?: listOfNotNull(proxy(id)) }.distinctBy { it.id }
 }
 
 /** Назначенные — где-то выбранные (выход, приложения, сайты), как группа «Назначенные» на ПК. */
@@ -64,7 +64,18 @@ internal fun Settings.assignedIds(): Set<String> = buildSet {
  */
 internal fun MainActivity.checkActive(onlyUnchecked: Boolean = false) {
     val list = settings.usedProxies().filter { !onlyUnchecked || it.check == null }
-    if (list.isNotEmpty()) checkProxies(list)
+    if (list.isEmpty()) return
+    // После проверки — у групп с «Авто» лучший сервер в начало; VPN перечитает (туннель — только если порядок сменился).
+    checkProxies(list) {
+        val used = settings.assignedIds()
+        var changed = false
+        val groups = settings.groups.map { g ->
+            if (!g.auto || g.autoId !in used) return@map g
+            val best = g.copy(autoPick = "").autoCandidates().firstOrNull { it.check?.ok == true }?.id ?: return@map g
+            if (best == g.autoPick) g else { changed = true; g.copy(autoPick = best) }
+        }
+        if (changed) save(settings.copy(groups = groups))
+    }
 }
 
 /** Строка проверки прокси: IP · страна · отклик / не отвечает / не проверялся. */
@@ -97,8 +108,11 @@ internal fun MainActivity.homeView(): View {
     val on = st.state == Status.State.ON
     val s = settings
     val pend = hasDraft()
-    val failing = control.state()?.optJSONArray("failing")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+    val state = control.state()
+    val failing = state?.optJSONArray("failing")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+    autoNow = state?.optJSONObject("autos")?.let { o -> o.keys().asSequence().associateWith { o.optString(it) } } ?: emptyMap()
     val mainExit = if (s.mode.viaVpn) s.proxy(s.vpn) else null
+    val mainAuto = if (s.mode.viaVpn) s.autoGroup(s.vpn) else null
     val badExit = when {
         !on || pend -> null
         mainExit != null && mainExit.title in failing -> mainExit.title
@@ -127,7 +141,7 @@ internal fun MainActivity.homeView(): View {
             pend -> addView(hbox(10) {
                 addView(vbox(2) {
                     if (draftModeNow != s.mode) addView(text("${s.mode.title} → ${draftModeNow.title}", 13f, C.WARN, bold = true))
-                    if (draftVpnNow != s.vpn) addView(text("${s.proxy(s.vpn)?.title ?: "нет выхода"} → ${s.proxy(draftVpnNow)?.title ?: "нет выхода"}",
+                    if (draftVpnNow != s.vpn) addView(text("${s.exitTitle(s.vpn) ?: "нет выхода"} → ${s.exitTitle(draftVpnNow) ?: "нет выхода"}",
                         13f, C.WARN, bold = true))
                     addView(text(if (on) "Применится, когда нажмёте «Переключить»" else "Применится, когда нажмёте «Включить»",
                         12f, C.MUTED))
@@ -139,10 +153,11 @@ internal fun MainActivity.homeView(): View {
                 else "$badExit не отвечает — приложения через него без интернета. Выход приложения меняется в «Правилах».",
                 13f, C.WARN))
             error -> addView(text(st.text, 13f, C.CHIP_TEXT))
-            on && s.mode.viaVpn && mainExit == null -> addView(text("Выход не выбран — пока всё идёт напрямую. Нажмите на прокси ниже.", 13f, C.WARN_SOFT))
+            on && s.mode.viaVpn && mainExit == null && mainAuto == null -> addView(text("Выход не выбран — пока всё идёт напрямую. Нажмите на прокси ниже.", 13f, C.WARN_SOFT))
             on && s.mode == Mode.SELECTED && s.sites.isEmpty() && s.apps.none { it.target is Target.Via || it.target == Target.Block } ->
                 addView(text("Приложения не выбраны — пока всё идёт напрямую. Выберите их в «Правилах».", 13f, C.WARN_SOFT))
-            on && s.mode.viaVpn -> addView(text("Весь телефон через ${mainExit?.title}" +
+            on && s.mode.viaVpn -> addView(text("Весь телефон через ${s.exitTitle(s.vpn)}" +
+                (mainAuto?.let { g -> autoNow[g.autoId]?.let { s.proxy(it)?.title }?.let { " (сейчас $it)" } } ?: "") +
                 if (s.mode == Mode.ALL) ", кроме исключений в «Правилах»" else "", 13f, C.MUTED))
             on -> addView(text("Через VPN — только приложения и сайты из «Правил»", 13f, C.MUTED))
             else -> addView(text("Выключено — всё идёт напрямую", 13f, C.MUTED))
@@ -330,6 +345,10 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean): Unit = with(b
                 setOnClickListener { groupMenu(group) }
             }, LinearLayout.LayoutParams(dp(44), dp(40)))
         })
+        if (group != null && group.auto && group.autoId !in assigned && !filtering) {
+            addView(divider())
+            addView(autoRow(group, on))
+        }
         if (folded) return
         for (p in list) {
             if (count >= LIMIT) return
@@ -339,7 +358,14 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean): Unit = with(b
         }
     }
     val top = s.proxies.filter { it.id in assigned && shown(it) }
-    if (top.isNotEmpty()) section("Назначенные", "assigned", null, top)
+    val topAuto = if (filtering) emptyList() else s.groups.filter { it.auto && it.autoId in assigned }
+    if (top.isNotEmpty() || topAuto.isNotEmpty()) {
+        section("Назначенные", "assigned", null, top)
+        if (!Fold.folded(this@exitRows, "assigned", top.size, false)) topAuto.forEach { g ->
+            addView(divider())
+            addView(autoRow(g, on))
+        }
+    }
     val headed = HashSet<String>()
     for (g in s.groups) {
         if (g.sub.isNotEmpty() && headed.add(g.sub)) s.subs.firstOrNull { it.id == g.sub }?.let { sub ->
@@ -506,19 +532,19 @@ internal fun MainActivity.groupMenu(g: Group) {
     if (g.sub.isNotEmpty()) { subGroupMenu(g); return }
     android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
         .setTitle(g.name)
-        .setItems(arrayOf("Проверить группу", "Переименовать", "Удалить группу")) { _, which ->
+        .setItems(arrayOf("Проверить группу", if (g.auto) "Автовыбор: выключить" else "Автовыбор: включить",
+            "Переименовать", "Удалить группу")) { _, which ->
             when (which) {
                 0 -> checkProxies(g.proxies)
-                1 -> ask("Название группы", g.name, "Сохранить") { n ->
+                1 -> toggleAuto(g)
+                2 -> ask("Название группы", g.name, "Сохранить") { n ->
                     if (n.isNotEmpty()) {
                         save(settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(name = n) else it }), reload = false)
                         render()
                     }
                 }
                 else -> confirm("Удалить «${g.name}»?", "Удалятся и прокси в ней (${g.proxies.size}); правила на них станут «по умолчанию».", "Удалить") {
-                    var s = settings
-                    g.proxies.forEach { s = s.withoutProxy(it.id) }
-                    save(s.copy(groups = s.groups.filter { it.id != g.id }))
+                    save(settings.withoutGroup(g))
                     render()
                 }
             }
@@ -529,25 +555,88 @@ internal fun MainActivity.groupMenu(g: Group) {
 private fun MainActivity.subGroupMenu(g: Group) {
     android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
         .setTitle(g.name)
-        .setItems(arrayOf("Проверить группу", "Переименовать", "Обновить подписку", "Не брать этот раздел")) { _, which ->
+        .setItems(arrayOf("Проверить группу", if (g.auto) "Автовыбор: выключить" else "Автовыбор: включить",
+            "Переименовать", "Обновить подписку", "Не брать этот раздел")) { _, which ->
             when (which) {
                 0 -> checkProxies(g.proxies)
-                1 -> ask("Название группы", g.name, "Сохранить") { n ->
+                1 -> toggleAuto(g)
+                2 -> ask("Название группы", g.name, "Сохранить") { n ->
                     if (n.isNotEmpty()) {
                         save(settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(name = n) else it }), reload = false)
                         render()
                     }
                 }
-                2 -> updateSub(g.sub, manual = true)
+                3 -> updateSub(g.sub, manual = true)
                 else -> confirm("Не брать «${g.name}»?", "Раздел уберётся и не вернётся при обновлении (вернуть — в настройках " +
                     "подписки). Правила на его серверы станут «по умолчанию».", "Убрать") {
-                    var s = settings
-                    g.proxies.forEach { s = s.withoutProxy(it.id) }
-                    s = s.copy(groups = s.groups.filter { it.id != g.id },
-                        subs = s.subs.map { if (it.id == g.sub) it.copy(off = (it.off + g.section).distinct()) else it })
+                    var s = settings.withoutGroup(g)
+                    s = s.copy(subs = s.subs.map { if (it.id == g.sub) it.copy(off = (it.off + g.section).distinct()) else it })
                     save(s)
                     render()
                 }
             }
         }.show()
+}
+
+/** «Авто — лучший из группы»: сейчас (у службы) / лучший по последней проверке. Выбор — как прокси: до кнопки. */
+private fun MainActivity.autoRow(g: Group, on: Boolean): View {
+    val s = settings
+    val viaVpn = draftModeNow.viaVpn
+    val isExit = viaVpn && s.mode.viaVpn && s.vpn == g.autoId
+    val isNext = viaVpn && hasDraft() && draftVpnNow == g.autoId && s.vpn != g.autoId
+    val nowId = autoNow[g.autoId] ?: g.autoCandidates().firstOrNull()?.id
+    val now = s.proxy(nowId)
+    val line = when {
+        g.proxies.any { it.id in checking } -> "проверка группы…"
+        now == null -> "в группе нет серверов"
+        now.check?.ok == true -> "сейчас ${now.title} · ${now.check.ms} мс"
+        else -> "сейчас ${now.title} · проверится при включении"
+    }
+    return hbox(12) {
+        setBackgroundColor(when {
+            isNext -> 0xFF2A2213.toInt()
+            isExit && on -> 0xFF12211A.toInt()
+            else -> 0
+        })
+        pad(14, 6, 14, 6)
+        minimumHeight = dp(52)
+        background = pressable(ColorDrawable(when {
+            isNext -> 0xFF2A2213.toInt()
+            isExit && on -> 0xFF12211A.toInt()
+            else -> 0
+        }), 0)
+        addView(icon(R.drawable.ic_refresh, C.ACCENT, 16))
+        addView(vbox(3) {
+            addView(hbox(6) {
+                addView(text("Авто — лучший из группы", 15f, bold = true, lines = 1))
+                if (isExit) addView(pill("выход", C.OK_TEXT, C.OK_BG))
+                if (isNext) addView(pill("будет", C.WARN, C.WARN_BG))
+            })
+            addView(text(line, 12f, C.MUTED, lines = 1))
+        }, lp(0, WRAP_CONTENT, 1f))
+        contentDescription = "Авто — лучший из группы «${g.name}», $line"
+        setOnClickListener {
+            if (!draftModeNow.viaVpn) { toast("В режиме «${Mode.SELECTED.title}» выход у каждого приложения — в «Правилах»"); return@setOnClickListener }
+            draftVpn = if (g.autoId == settings.vpn) null else g.autoId
+            render()
+        }
+    }
+}
+
+/** Включить / выключить «Автовыбор» у группы (выключение убирает её «Авто» из правил — они станут «по умолчанию»). */
+private fun MainActivity.toggleAuto(g: Group) {
+    if (!g.auto) {
+        save(settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(auto = true) else it }), reload = false)
+        render()
+        return
+    }
+    val used = g.autoId in settings.assignedIds()
+    fun off() {
+        val s = settings.withoutProxy(g.autoId)
+        save(s.copy(groups = s.groups.map { if (it.id == g.id) it.copy(auto = false) else it }))
+        if (draftVpn == g.autoId) draftVpn = null
+        render()
+    }
+    if (used) confirm("Выключить «Авто» группы «${g.name}»?", "Оно сейчас выбрано: правила на него станут «по умолчанию».", "Выключить") { off() }
+    else off()
 }

@@ -138,10 +138,7 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
                 val offChanged = sub != null && s.off.toSet() != sub.off.toSet()
                 var next = settings.copy(subs = if (sub == null) settings.subs + s else settings.subs.map { if (it.id == s.id) s else it })
                 // Снятые галочки — разделы уходят сразу (как «Не брать этот раздел»); отмеченные вернутся при обновлении.
-                if (offChanged) next.groups.filter { it.sub == s.id && it.section in s.off }.forEach { g ->
-                    g.proxies.forEach { next = next.withoutProxy(it.id) }
-                    next = next.copy(groups = next.groups.filter { it.id != g.id })
-                }
+                if (offChanged) next.groups.filter { it.sub == s.id && it.section in s.off }.forEach { g -> next = next.withoutGroup(g) }
                 save(next, reload = offChanged)
                 form = null
                 render()

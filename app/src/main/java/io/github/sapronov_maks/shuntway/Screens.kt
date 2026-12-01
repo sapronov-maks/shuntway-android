@@ -52,7 +52,7 @@ internal fun MainActivity.targetLabel(t: Target): String = when (t) {
     Target.Default -> if (settings.mode.viaVpn) "как все" else "не в VPN"
     Target.Direct -> "Напрямую"
     Target.Block -> "Блок"
-    is Target.Via -> settings.proxy(t.proxyId)?.title ?: "удалён"
+    is Target.Via -> settings.exitTitle(t.proxyId) ?: "удалён"
 }
 
 internal fun MainActivity.targetPill(t: Target): View = when (t) {
@@ -65,15 +65,17 @@ internal fun MainActivity.targetPill(t: Target): View = when (t) {
  * Проверка по кнопке (и используемых — при включении): HTTP/SOCKS5 — по 8 одновременно напрямую; серверы через
  * Xray (VLESS, подписки) — пачками по 40 одним временным Xray в `:check`, как «Проверить группу» на ПК.
  */
-internal fun MainActivity.checkProxies(list: List<Proxy>) {
+internal fun MainActivity.checkProxies(list: List<Proxy>, then: (() -> Unit)? = null) {
     val todo = list.filter { it.id !in checking && !it.gone }
-    if (todo.isEmpty()) return
+    if (todo.isEmpty()) { then?.invoke(); return }
     checking += todo.map { it.id }
     render()
+    var left = todo.size
     fun result(p: Proxy, c: Check) = ui.post {
         checking -= p.id
         save(settings.withCheck(p.id, c), reload = false)
         if (!c.ok && p.id in settings.assignedIds()) Journal.add(this, true, "Проверка: ${p.title} (${p.kind.typeName}) не ответил")
+        if (--left == 0) then?.invoke()
         if (!isFinishing && form == null) render()
     }
     val (viaXray, plain) = todo.partition { it.kind.core }
@@ -155,7 +157,7 @@ private fun MainActivity.appsBlock(box: LinearLayout) = with(box) {
     })
     addView(text(when (s.mode) {
         Mode.ALL_VPN -> "Режим «${s.mode.title}»: правила сейчас не действуют — весь телефон идёт через выход VPN."
-        Mode.ALL -> "Остальные приложения — через ${s.proxy(s.vpn)?.title ?: "выход VPN"} (режим «${s.mode.title}»). " +
+        Mode.ALL -> "Остальные приложения — через ${s.exitTitle(s.vpn) ?: "выход VPN"} (режим «${s.mode.title}»). " +
             "Правило сайта главнее правила приложения."
         Mode.SELECTED -> "Режим «${s.mode.title}»: в VPN только приложения с прокси. Правило сайта главнее правила приложения."
     }, 12f, if (s.mode.rules) C.MUTED else C.WARN_SOFT))
@@ -281,6 +283,18 @@ internal fun MainActivity.settingsView(): View = page {
             }, lp(0, WRAP_CONTENT, 1f))
             addView(icon(R.drawable.ic_external, 0xFF6E747C.toInt(), 18))
         })
+    })
+
+    addView(section("Значок"))
+    addView(card {
+        addView(checkRow("Значок VPN в шторке",
+            "Уведомление «VPN включён» со значком. Выключено — без него (значок-ключ VPN Android показывает сам).",
+            settings.notifyIcon) {
+            val on = !settings.notifyIcon
+            if (on) askNotifications()
+            save(settings.copy(notifyIcon = on))
+            render()
+        }.apply { pad(14, 10) })
     })
 
     addView(section("Ядро для VLESS и т.п."))
@@ -487,7 +501,6 @@ internal fun MainActivity.firstRunView(): View = vbox {
                 startActivityForResult(ask, MainActivity.REQ_VPN)
             } else {
                 FirstRun.done(this@firstRunView)
-                askNotifications()
                 render()
             }
         })

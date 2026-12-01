@@ -25,12 +25,17 @@ class Plan private constructor(
     val table: Router.Table,
     /** Все соединения без правила сайта — в один выход: Android не спрашиваем. -1 — спрашивать. */
     val single: Int,
+    val autos: List<Auto>,
     val warnings: List<String>,
     /** Всё, от чего зависит пересылка (без имён прокси и портов Xray): совпал — перезапускать VPN незачем. */
     val key: String,
 ) {
-    /** Строка таблицы выходов для C. */
-    class Exit(val type: Int, val address: String, val port: Int, val user: String, val pass: String, val label: String)
+    /** Строка таблицы выходов для C. proxyId — какой прокси (для «Авто» — id выхода «Авто»). */
+    class Exit(val type: Int, val address: String, val port: Int, val user: String, val pass: String, val label: String,
+               val proxyId: String = "")
+
+    /** «Авто»: строка таблицы [exit] — группа [idx] C с кандидатами [cands] (строки таблицы, лучший первым). */
+    class Auto(val exit: Int, val idx: Int, val cands: IntArray, val autoId: String)
 
     companion object {
         const val BLOCK = -1
@@ -54,10 +59,10 @@ class Plan private constructor(
                 if (exits.size >= MAX) return BLOCK.also { warnings += "Слишком много разных выходов (больше $MAX)" }
                 val k = p.kind
                 exits += when (k) {
-                    is ProxyKind.Http -> Exit(Native.EXIT_HTTP, k.server.address, k.server.port, k.server.user, k.server.pass, p.title)
-                    is ProxyKind.Socks -> Exit(socksType(p), k.server.address, k.server.port, k.server.user, k.server.pass, p.title)
+                    is ProxyKind.Http -> Exit(Native.EXIT_HTTP, k.server.address, k.server.port, k.server.user, k.server.pass, p.title, p.id)
+                    is ProxyKind.Socks -> Exit(socksType(p), k.server.address, k.server.port, k.server.user, k.server.pass, p.title, p.id)
                     // Адрес входа Xray — ниже, когда известны свободные порты.
-                    is ProxyKind.VlessKind, is ProxyKind.XrayRaw -> Exit(socksType(p), "", 0, "", "", p.title)
+                    is ProxyKind.VlessKind, is ProxyKind.XrayRaw -> Exit(socksType(p), "", 0, "", "", p.title, p.id)
                 }
                 if (k.core) {
                     coreProxies += p
@@ -66,11 +71,30 @@ class Plan private constructor(
                 exits.size - 1
             }
 
+            val autos = mutableListOf<Auto>()
+
+            /**
+             * «Авто — лучший из группы»: кандидаты (до 16, лучший первым) — обычные строки таблицы, сверху —
+             * строка-указатель. Переход на следующего при сбоях делает C, без проверок в фоне.
+             */
+            fun autoOf(g: Group): Int = ids.getOrPut(g.autoId) {
+                if (autos.size >= 8) return BLOCK.also { warnings += "Слишком много «Авто» (больше 8)" }
+                val cands = g.autoCandidates().take(16).map(::exitOf).filter { it != BLOCK }.distinct()
+                if (cands.isEmpty()) return BLOCK.also { warnings += "«Авто — ${g.name}»: в группе нет серверов" }
+                if (exits.size >= MAX) return BLOCK.also { warnings += "Слишком много разных выходов (больше $MAX)" }
+                exits += Exit(Native.EXIT_AUTO, "", autos.size, "", "", "Авто — ${g.name}", g.autoId)
+                autos += Auto(exits.size - 1, autos.size, cands.toIntArray(), g.autoId)
+                exits.size - 1
+            }
+
+            /** Выход по id: прокси или «Авто» группы; нет такого — null. */
+            fun exitOfId(id: String?): Int? = s.autoGroup(id)?.let(::autoOf) ?: s.proxy(id)?.let(::exitOf)
+
             fun targetExit(t: Target, default: Int?): Int? = when (t) {
                 Target.Default -> default
                 Target.Direct -> DIRECT
                 Target.Block -> BLOCK
-                is Target.Via -> s.proxy(t.proxyId)?.let(::exitOf) ?: BLOCK.also {
+                is Target.Via -> exitOfId(t.proxyId) ?: BLOCK.also {
                     warnings += "Правило ведёт на удалённый прокси — блок"
                 }
             }
@@ -87,9 +111,9 @@ class Plan private constructor(
             val fallback: Int
 
             when (s.mode) {
-                Mode.ALL_VPN -> fallback = s.proxy(s.vpn)?.let(::exitOf) ?: DIRECT
+                Mode.ALL_VPN -> fallback = exitOfId(s.vpn) ?: DIRECT
                 Mode.ALL -> {
-                    val vpn = s.proxy(s.vpn)?.let(::exitOf)
+                    val vpn = exitOfId(s.vpn)
                     fallback = vpn ?: DIRECT
                     for (a in s.apps) {
                         if (a.pkg == self) continue
@@ -134,6 +158,7 @@ class Plan private constructor(
                     .append(e.user).append(',').append(e.pass).append(';') }
                 append('|')
                 coreProxies.forEach { append(Settings.kindJson(it.kind)).append(';') }
+                autos.forEach { a -> append("auto").append(a.exit).append(':').append(a.cands.joinToString(",")).append(';') }
                 append('|').append(siteRules).append('|').append(uids.toSortedMap()).append('|')
                 append(fallback).append('|').append(single).append('|').append(direct)
             }
@@ -142,13 +167,13 @@ class Plan private constructor(
             val inbounds = Core.allocate(coreProxies)
             inbounds.forEachIndexed { i, b ->
                 val id = coreIds[i]
-                exits[id] = Exit(exits[id].type, "127.0.0.1", b.port, b.user, b.pass, exits[id].label)
+                exits[id] = Exit(exits[id].type, "127.0.0.1", b.port, b.user, b.pass, exits[id].label, exits[id].proxyId)
             }
 
             val labels = exits.mapIndexed { i, e -> i to e.label }.toMap()
             return Plan(
                 s.mode, allowed.distinct(), disallowed.distinct(), exits, siteRules, inbounds, direct,
-                Router.Table(uids, fallback, labels), single, warnings.distinct(), key,
+                Router.Table(uids, fallback, labels), single, autos, warnings.distinct(), key,
             )
         }
     }

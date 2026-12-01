@@ -15,6 +15,8 @@ object Native {
     const val EXIT_HTTP = 2
     /** SOCKS5 без UDP (UDP — блок). */
     const val EXIT_SOCKS5_TCP = 3
+    /** «Авто» — указатель на группу кандидатов ([setAuto]); при сбоях C сам переходит к следующему. */
+    const val EXIT_AUTO = 4
 
     @JvmStatic external fun start(config: String, tunFd: Int): Boolean
     @JvmStatic external fun stop(): Boolean
@@ -25,6 +27,10 @@ object Native {
 
     /** Таблица выходов и правила — только при остановленном туннеле. */
     @JvmStatic external fun clearExits()
+    /** «Авто»: строка [id] — группа [idx] с кандидатами [ids] (строки таблицы, лучший первым). */
+    @JvmStatic external fun setAuto(id: Int, idx: Int, ids: IntArray): Boolean
+    /** Текущий кандидат группы «Авто» (строка таблицы) или -1. */
+    @JvmStatic external fun autoCurrent(idx: Int): Int
     @JvmStatic external fun setExit(id: Int, type: Int, addr: String?, port: Int, user: String?, pass: String?): Boolean
 
     /** Всё без правила сайта — в один выход: Android о владельце соединения не спрашиваем. -1 — спрашивать. */

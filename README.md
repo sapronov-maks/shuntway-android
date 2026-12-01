@@ -28,6 +28,10 @@ The interface is in Russian.
   provider asks, or every 3/6/12/24 h) and by button — never in the background. A group is checked with one
   temporary Xray.
 - **Groups collapse** with a tap on the header; big groups start collapsed.
+- **Auto — the best of a group** (group menu → Auto-select): the group is checked when you turn the VPN on or
+  switch, and the fastest server is used; if it stops responding (3 failed connections in a row), the next one is
+  used at once. No checks in the background, no extra traffic. Subscription sections where the provider offers
+  auto-selection have it on from the start.
 - **Add proxy**: paste links, one or many (`http://…`, `socks5://…`, `vless://…`, `login:password@ip:port`,
   `ip:port:login:password`), or fill in the fields on the **Manually** tab. Groups.
 - **Block UDP** for a SOCKS5 or VLESS proxy: for servers without UDP or when the mobile network blocks UDP to the
@@ -40,6 +44,7 @@ The interface is in Russian.
 - **Connections**: which app goes where and through what, collected only while the screen is open.
 - **Updates**: once a day, when you open the app, it looks for a new release on GitHub (or tap **Check** in
   Settings). It installs only when you tap **Update**; settings and proxies are kept.
+- **Notification icon**: off by default (Android shows its VPN key anyway); can be turned on in Settings.
 - **Quiet**: no other background work; "direct" without site rules bypasses the VPN completely.
 - HTTP and SOCKS5 forwarding is done in C (a fork of [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel)),
   so the VPN service stays small: about 24 MB without Xray.

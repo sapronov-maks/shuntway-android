@@ -122,15 +122,22 @@ object Links {
             val k = if (e >= 0) pair.substring(0, e) else pair
             val value = dec(if (e >= 0) pair.substring(e + 1) else "")
             v = when (k) {
-                "type" -> v.copy(network = value)
+                "type" -> v.copy(network = if (value == "raw") "tcp" else value)
                 "security" -> v.copy(security = value)
+                "encryption" -> v.copy(encryption = value)
+                "pqv" -> v.copy(pqv = value)
+                "ech" -> v.copy(ech = value)
+                "pcs" -> v.copy(pcs = value)
+                "vcn" -> v.copy(vcn = value)
+                "authority" -> v.copy(authority = value)
                 "flow" -> v.copy(flow = value)
                 "sni", "serverName" -> v.copy(sni = value)
                 "fp" -> v.copy(fingerprint = value)
                 "pbk" -> v.copy(publicKey = value)
                 "sid" -> v.copy(shortId = value)
                 "spx" -> v.copy(spiderX = value)
-                "path" -> v.copy(path = value)
+                // gRPC: serviceName; пустое значение не затирает уже найденный путь (как на ПК).
+                "path", "serviceName" -> if (value.isNotEmpty() || v.path.isEmpty()) v.copy(path = value) else v
                 "host" -> v.copy(host = value)
                 "mode" -> v.copy(mode = value)
                 "alpn" -> v.copy(alpn = value)

@@ -101,7 +101,7 @@ internal fun MainActivity.exitPicker(title: String, current: Target?, withDefaul
         val q = query.trim().lowercase()
         if (!proxiesOnly && q.isEmpty()) {
             if (withDefault) add(option("По умолчанию",
-                if (settings.mode.viaVpn) "как весь телефон — ${settings.proxy(settings.vpn)?.title ?: "выход VPN"}"
+                if (settings.mode.viaVpn) "как весь телефон — ${settings.exitTitle(settings.vpn) ?: "выход VPN"}"
                 else "не в VPN (режим «${Mode.SELECTED.title}»)", false, current == Target.Default) { pick(Target.Default) })
             add(option("Напрямую", "мимо прокси", false, current == Target.Direct) { pick(Target.Direct) })
             add(option("Блок", "без интернета", false, current == Target.Block) { pick(Target.Block) })
@@ -120,6 +120,11 @@ internal fun MainActivity.exitPicker(title: String, current: Target?, withDefaul
             found += ps.size
             if (shown >= PICKER_LIMIT) continue
             add(groupHead(if (many) "${g.name} · ${ps.size}" else g.name))
+            if (g.auto && q.isEmpty()) {
+                list.addView(divider())
+                list.addView(option("Авто — лучший из группы", "сервер выбирается сам, при сбое — следующий", false,
+                    (current as? Target.Via)?.proxyId == g.autoId) { pick(Target.Via(g.autoId)) })
+            }
             for (p in ps) {
                 if (shown >= PICKER_LIMIT) break
                 list.addView(divider())
@@ -286,7 +291,8 @@ internal fun MainActivity.appChooser(p: Proxy) {
 internal fun MainActivity.groupChooser(selected: String?, onPick: (String) -> Unit): View = vbox {
     background = shape(C.BG, 14, C.BORDER)
     clipToOutline = true
-    settings.groups.forEachIndexed { i, g ->
+    // Разделы подписки — не сюда: их содержимое меняет только обновление подписки.
+    settings.groups.filter { it.sub.isEmpty() }.forEachIndexed { i, g ->
         if (i > 0) addView(divider())
         addView(option(g.name, "прокси: ${g.proxies.size}", false, g.id == selected) { onPick(g.id) })
     }
@@ -330,7 +336,7 @@ internal fun MainActivity.checkRow(title: String, note: String, on: Boolean, tog
 
 internal fun MainActivity.pasteSheet() {
     var socks = true
-    var groupId = settings.groups.firstOrNull()?.id
+    var groupId = settings.groups.firstOrNull { it.sub.isEmpty() }?.id
     val clip = getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
     val input = EditText(this).apply {
         setText(if (Links.parseList(clip).items.isNotEmpty()) clip else "")
@@ -373,7 +379,8 @@ internal fun MainActivity.pasteSheet() {
         }
         groupBox.removeAllViews()
         groupBox.addView(text("В группу", 12f, C.MUTED))
-        groupBox.addView(groupChooser(groupId?.takeIf { id -> settings.groups.any { it.id == id } } ?: settings.groups.firstOrNull()?.id) { id ->
+        groupBox.addView(groupChooser(groupId?.takeIf { id -> settings.groups.any { it.id == id && it.sub.isEmpty() } }
+            ?: settings.groups.firstOrNull { it.sub.isEmpty() }?.id) { id ->
             groupId = id; refresh()
         })
         add.text = if (r.items.isEmpty()) "Добавить" else "Добавить ${r.items.size}"
@@ -381,8 +388,8 @@ internal fun MainActivity.pasteSheet() {
         add.setOnClickListener {
             if (r.items.isEmpty()) return@setOnClickListener
             var s = settings
-            if (s.groups.isEmpty()) s = s.copy(groups = listOf(Group("g" + Ids.next(), "Мои", emptyList())))
-            val gid = groupId?.takeIf { id -> s.groups.any { it.id == id } } ?: s.groups.first().id
+            if (s.groups.none { it.sub.isEmpty() }) s = s.copy(groups = s.groups + Group("g" + Ids.next(), "Мои", emptyList()))
+            val gid = groupId?.takeIf { id -> s.groups.any { it.id == id && it.sub.isEmpty() } } ?: s.groups.first { it.sub.isEmpty() }.id
             // Повторы (тот же тип, адрес, порт, логин) с уже добавленными не добавляются.
             val have = s.proxies.map { key(it.kind) }.toHashSet()
             var added = 0
@@ -505,7 +512,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
         is ProxyKind.VlessKind -> 2
         else -> 1
     }
-    var groupId = p?.let { settings.groupOf(it.id)?.id } ?: proxyGroup ?: settings.groups.firstOrNull()?.id
+    var groupId = p?.let { settings.groupOf(it.id)?.id } ?: proxyGroup?.takeIf { id -> settings.groups.any { it.id == id && it.sub.isEmpty() } } ?: settings.groups.firstOrNull { it.sub.isEmpty() }?.id
     val srv = (kind as? ProxyKind.Http)?.server ?: (kind as? ProxyKind.Socks)?.server
     val name = field(p?.name.orEmpty(), "необязательно")
     val addr = field(srv?.address.orEmpty(), "1.2.3.4", mono = true)
@@ -644,8 +651,8 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
             addView(primary("Сохранить") {
                 val pr = build() ?: return@primary
                 var s = settings
-                if (s.groups.isEmpty()) s = s.copy(groups = listOf(Group("g" + Ids.next(), "Мои", emptyList())))
-                val gid = groupId?.takeIf { id -> s.groups.any { it.id == id } } ?: s.groups.first().id
+                if (s.groups.none { it.sub.isEmpty() }) s = s.copy(groups = s.groups + Group("g" + Ids.next(), "Мои", emptyList()))
+                val gid = groupId?.takeIf { id -> s.groups.any { it.id == id && it.sub.isEmpty() } } ?: s.groups.first { it.sub.isEmpty() }.id
                 save(s.withProxy(gid, pr))
                 proxyGroup = gid
                 form = null
