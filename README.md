@@ -27,7 +27,8 @@ The interface is in Russian.
   as whole Xray outbounds. Expiry and traffic are shown. Updated when you open the app and it is due (as the
   provider asks, or every 3/6/12/24 h) and by button — never in the background. A group is checked with one
   temporary Xray.
-- **Groups collapse** with a tap on the header; big groups start collapsed.
+- **Groups collapse** with a tap on the header; big groups start collapsed. **Often used**: the top 3 exits of the
+  last 30 days are shown above the list in the "All via VPN…" modes.
 - **Auto — the best of a group** (group menu → Auto-select): the group is checked when you turn the VPN on or
   switch, and the fastest server is used; if it stops responding (3 failed connections in a row), the next one is
   used at once. No checks in the background, no extra traffic. Subscription sections where the provider offers
@@ -37,8 +38,8 @@ The interface is in Russian.
 - **Block UDP** for a SOCKS5 or VLESS proxy: for servers without UDP or when the mobile network blocks UDP to the
   proxy. UDP is blocked at once and never goes direct; browsers switch to TCP.
 - **Stays on**: the app never turns the VPN off by itself. Changing the mode, proxies or rules switches traffic
-  without dropping the VPN. So that Android does not close it either, turn on **Always-on VPN**
-  (Settings → Leak protection).
+  without dropping the VPN. Turn on Android's **Always-on VPN** (Settings → Leak protection shows whether it is
+  on and opens the right screen): Android then starts the VPN by itself after a reboot and after an app update.
 - **VLESS** goes through Xray, which runs only while some rule needs it. Reality and XHTTP links (with the
   `extra` parameter) are pasted as is.
 - **Connections**: which app goes where and through what, collected only while the screen is open.

@@ -191,6 +191,9 @@ class TunnelService : VpnService() {
                 if (cur in p.exits.indices) autos.put(a.autoId, p.exits[cur].proxyId)
             }
             o.put("autos", autos)
+            // «Постоянный VPN» узнаётся только изнутри службы VPN.
+            o.put("always_on", isAlwaysOn)
+            o.put("lockdown", isLockdownEnabled)
         }
         return o
     }

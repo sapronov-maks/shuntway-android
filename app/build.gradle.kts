@@ -11,7 +11,7 @@ val signProps = Properties().apply {
 }
 
 // Версия: файл выпуска Shuntway-<версия>-<архитектура>.apk; versionCode — как Updater.versionKey (1.2.3 → 1002003).
-val appVersion = "0.6"
+val appVersion = "0.7"
 val appVersionCode = appVersion.split('.').map { it.toInt() }.let { p -> (p + listOf(0, 0, 0)).let { it[0] * 1_000_000 + it[1] * 1_000 + it[2] } }
 
 // Без AndroidX и прочих библиотек: интерфейс на встроенных элементах Android — меньше памяти (SPEC).

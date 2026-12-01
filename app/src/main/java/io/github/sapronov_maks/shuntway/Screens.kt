@@ -272,14 +272,24 @@ internal fun MainActivity.settingsView(): View = page {
 
     addView(section("Защита от утечек"))
     addView(card {
-        addView(row({
-            runCatching { startActivity(Intent(AndroidSettings.ACTION_VPN_SETTINGS)) }
-                .onFailure { toast("Откройте: Настройки → Сеть → VPN") }
-        }) {
+        val always = AlwaysOn.known(this@settingsView)
+        addView(row({ openVpnSettings() }) {
             addView(vbox(3) {
-                addView(text("Постоянный VPN", 15f, bold = true))
-                addView(text("Откроет настройки Android: «Постоянный VPN» и «Блокировать без VPN». Включено — без приложения интернета нет.",
-                    12f, C.MUTED))
+                addView(hbox(8) {
+                    addView(text("Постоянный VPN", 15f, bold = true))
+                    addView(when (always) {
+                        true -> pill("включён", C.OK_TEXT, C.OK_BG, 12f)
+                        false -> pill("выключен", C.WARN, C.WARN_BG, 12f)
+                        null -> pill("узнаем при включении VPN", C.CHIP_TEXT, C.CHIP, 12f)
+                    })
+                })
+                addView(text(when (always) {
+                    true -> "Android включает VPN сам, и после перезагрузки телефона. " +
+                        if (AlwaysOn.lockdown(this@settingsView)) "«Блокировать без VPN» включено: если VPN закроется, интернета нет — мимо ничего не уйдёт."
+                        else "«Блокировать без VPN» выключено: если VPN закроется, интернет пойдёт напрямую."
+                    else -> "С ним Android включает VPN сам, и после перезагрузки. Нажмите → ⚙ у Shuntway → «Постоянный VPN». " +
+                        "Там же «Блокировать без VPN»: если VPN закроется, интернет не пойдёт мимо него."
+                }, 12f, C.MUTED))
             }, lp(0, WRAP_CONTENT, 1f))
             addView(icon(R.drawable.ic_external, 0xFF6E747C.toInt(), 18))
         })

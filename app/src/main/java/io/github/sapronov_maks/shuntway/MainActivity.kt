@@ -198,6 +198,7 @@ class MainActivity : Activity() {
         }
         Status.write(this, Status.State.OFF, "")
         TunnelService.start(this)
+        if (settings.mode.viaVpn) Usage.add(this, settings.vpn)
         checkActive()
         ui.postDelayed({ render() }, 900)
     }

@@ -237,7 +237,7 @@ internal fun MainActivity.useForPhone(p: Proxy) {
     draftVpn = null
     // Из «Всё напрямую, кроме…» — в «Всё через VPN, кроме…» (правила сохраняются); иначе режим не трогаем.
     save(settings.copy(mode = if (settings.mode == Mode.SELECTED) Mode.ALL else settings.mode, vpn = p.id))
-    if (!vpnOn()) startVpn()
+    if (!vpnOn()) startVpn() else Usage.add(this, p.id)
     toast("Весь телефон через ${p.title}")
     open(MainActivity.Tab.HOME)
 }

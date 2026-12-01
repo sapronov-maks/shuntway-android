@@ -86,3 +86,47 @@ object Fold {
         prefs(ctx).let { if (it.contains(id)) it.getBoolean(id, false) else size > 10 || dup }
     fun set(ctx: Context, id: String, folded: Boolean) = prefs(ctx).edit().putBoolean(id, folded).apply()
 }
+
+/**
+ * Часто используемые выходы: когда выход применён кнопкой («Включить» / «Переключить») — отметка с временем.
+ * Хранятся отметки за 30 дней (не больше 300); топ — по числу отметок. Только в окне, без фоновой работы.
+ */
+object Usage {
+    private const val DAYS30 = 30L * 24 * 3600 * 1000
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("usage", Context.MODE_PRIVATE)
+
+    private fun load(ctx: Context): List<Pair<String, Long>> =
+        prefs(ctx).getString("marks", "").orEmpty().lines().mapNotNull { l ->
+            val i = l.lastIndexOf(' ')
+            if (i <= 0) null else l.substring(0, i) to (l.substring(i + 1).toLongOrNull() ?: return@mapNotNull null)
+        }
+
+    fun add(ctx: Context, id: String?) {
+        if (id.isNullOrEmpty()) return
+        val now = System.currentTimeMillis()
+        val marks = (load(ctx).filter { now - it.second < DAYS30 } + (id to now)).takeLast(300)
+        prefs(ctx).edit().putString("marks", marks.joinToString("\n") { "${it.first} ${it.second}" }).apply()
+    }
+
+    /** Id выходов по убыванию частоты (за 30 дней); при равенстве — недавний выше. */
+    fun top(ctx: Context): List<String> {
+        val now = System.currentTimeMillis()
+        return load(ctx).filter { now - it.second < DAYS30 }.groupBy { it.first }
+            .entries.sortedWith(compareByDescending<Map.Entry<String, List<Pair<String, Long>>>> { it.value.size }
+                .thenByDescending { e -> e.value.maxOf { it.second } })
+            .map { it.key }
+    }
+}
+
+/**
+ * «Постоянный VPN» и «Блокировать без VPN»: Android сообщает их только самой службе VPN, поэтому окно запоминает
+ * последнее, что та сказала, — чтобы показать и при выключенном VPN.
+ */
+object AlwaysOn {
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("ui", Context.MODE_PRIVATE)
+    /** null — ещё не известно (VPN ни разу не был включён после установки). */
+    fun known(ctx: Context): Boolean? = prefs(ctx).let { if (it.contains("always_on")) it.getBoolean("always_on", false) else null }
+    fun lockdown(ctx: Context): Boolean = prefs(ctx).getBoolean("lockdown", false)
+    fun set(ctx: Context, on: Boolean, lockdown: Boolean) =
+        prefs(ctx).edit().putBoolean("always_on", on).putBoolean("lockdown", lockdown).apply()
+}

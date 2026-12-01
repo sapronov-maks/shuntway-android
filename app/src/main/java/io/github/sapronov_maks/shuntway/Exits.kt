@@ -30,6 +30,7 @@ internal fun MainActivity.applyDraft() {
     draftMode = null
     draftVpn = null
     save(s)
+    if (s.mode.viaVpn) Usage.add(this, s.vpn)
     checkActive()
     render()
 }
@@ -109,6 +110,7 @@ internal fun MainActivity.homeView(): View {
     val s = settings
     val pend = hasDraft()
     val state = control.state()
+    if (state != null && state.has("always_on")) AlwaysOn.set(this, state.optBoolean("always_on"), state.optBoolean("lockdown"))
     val failing = state?.optJSONArray("failing")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
     autoNow = state?.optJSONObject("autos")?.let { o -> o.keys().asSequence().associateWith { o.optString(it) } } ?: emptyMap()
     val mainExit = if (s.mode.viaVpn) s.proxy(s.vpn) else null
@@ -163,6 +165,15 @@ internal fun MainActivity.homeView(): View {
             else -> addView(text("Выключено — всё идёт напрямую", 13f, C.MUTED))
         }
         if (on && !pend && !error && st.text.isNotEmpty()) addView(text(st.text, 12f, C.WARN_SOFT))
+        // Пока «Постоянный VPN» выключен, Android может закрыть VPN сам — подсказать и дать дорогу к переключателю.
+        if (on && AlwaysOn.known(this@homeView) == false) addView(row({ openVpnSettings() }) {
+            background = pressable(shape(C.WARN_BG, 12, C.WARN_LINE), 12)
+            addView(vbox(2) {
+                addView(text("«Постоянный VPN» выключен", 14f, C.WARN, bold = true))
+                addView(text("С ним Android включает VPN сам, и после перезагрузки: ⚙ у Shuntway → «Постоянный VPN»", 12f, C.WARN_SOFT))
+            }, lp(0, WRAP_CONTENT, 1f))
+            addView(icon(R.drawable.ic_external, C.WARN, 18))
+        })
         if (draftModeNow == Mode.SELECTED) addView(selectedAppsCard())
 
         // Прокси
@@ -318,7 +329,7 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean): Unit = with(b
     fun shown(p: Proxy) = p.matches(q) && p.passes(homeFilter)
     var count = 0
     var found = 0
-    fun section(title: String, foldId: String, group: Group?, list: List<Proxy>, note: String = "") {
+    fun section(title: String, foldId: String, group: Group?, list: List<Proxy>, note: String = "", total: Int = list.size) {
         found += list.size
         if (count >= LIMIT) return
         val folded = !filtering && Fold.folded(this@exitRows, foldId, group?.proxies?.size ?: list.size, group?.sameAs.orEmpty().isNotEmpty())
@@ -329,10 +340,10 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean): Unit = with(b
             minimumHeight = dp(44)
             gravity = Gravity.CENTER_VERTICAL
             background = pressable(ColorDrawable(C.SURFACE2), 0)
-            contentDescription = "$title, ${list.size}, " + if (folded) "свёрнута" else "развёрнута"
+            contentDescription = "$title, $total, " + if (folded) "свёрнута" else "развёрнута"
             addView(icon(R.drawable.ic_chevron, C.MUTED, 16).apply { rotation = if (folded) 0f else 90f })
             addView(vbox(1) {
-                addView(text("$title · ${list.size}", 13f, C.CHIP_TEXT, bold = true, lines = 1))
+                addView(text("$title · $total", 13f, C.CHIP_TEXT, bold = true, lines = 1))
                 if (note.isNotEmpty()) addView(text(note, 11f, C.FAINT, lines = 1))
             }, lp(0, WRAP_CONTENT, 1f))
             setOnClickListener {
@@ -357,10 +368,22 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean): Unit = with(b
             count++
         }
     }
+    // Часто используемые — топ-3 выходов (кроме текущего) для режимов «Всё через VPN…».
+    if (!filtering && draftModeNow.viaVpn) {
+        val often = Usage.top(this@exitRows).filter { it != s.vpn && s.exitExists(it) }.take(3)
+        if (often.isNotEmpty()) {
+            section("Часто используемые", "often", null, emptyList(), "по нажатиям «Включить» и «Переключить» за 30 дней", total = often.size)
+            if (!Fold.folded(this@exitRows, "often", often.size, false)) often.forEach { id ->
+                addView(divider())
+                val g = s.autoGroup(id)
+                addView(if (g != null) autoRow(g, on) else exitRow(s.proxy(id)!!, on))
+            }
+        }
+    }
     val top = s.proxies.filter { it.id in assigned && shown(it) }
     val topAuto = if (filtering) emptyList() else s.groups.filter { it.auto && it.autoId in assigned }
     if (top.isNotEmpty() || topAuto.isNotEmpty()) {
-        section("Назначенные", "assigned", null, top)
+        section("Назначенные", "assigned", null, top, total = top.size + topAuto.size)
         if (!Fold.folded(this@exitRows, "assigned", top.size, false)) topAuto.forEach { g ->
             addView(divider())
             addView(autoRow(g, on))
@@ -639,4 +662,10 @@ private fun MainActivity.toggleAuto(g: Group) {
     }
     if (used) confirm("Выключить «Авто» группы «${g.name}»?", "Оно сейчас выбрано: правила на него станут «по умолчанию».", "Выключить") { off() }
     else off()
+}
+
+/** Настройки VPN Android: оттуда «⚙ у Shuntway → Постоянный VPN» (на сам переключатель Android приложение не пускает). */
+internal fun MainActivity.openVpnSettings() {
+    runCatching { startActivity(android.content.Intent(android.provider.Settings.ACTION_VPN_SETTINGS)) }
+        .onFailure { toast("Откройте: Настройки → Сеть → VPN") }
 }
