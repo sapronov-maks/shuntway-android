@@ -100,8 +100,9 @@ object Core {
     }
 
 
-    /** Выход VLESS — как `vless_outbound` в xray-desk (`xrayconf.rs`). */
+    /** Выход: сервер подписки — как есть (с нашим тегом); VLESS — как `vless_outbound` в Windows-версии. */
     private fun outbound(tag: String, k: ProxyKind): JSONObject {
+        if (k is ProxyKind.XrayRaw) return JSONObject(k.outbound).put("tag", tag)
         val v = (k as ProxyKind.VlessKind).v
         val network = v.network.ifEmpty { "tcp" }
         val user = JSONObject().put("id", v.id).put("encryption", "none")

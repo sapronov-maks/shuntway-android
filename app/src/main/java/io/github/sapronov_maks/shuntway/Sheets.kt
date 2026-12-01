@@ -30,7 +30,7 @@ private fun MainActivity.radio(on: Boolean): View = FrameLayout(this).apply {
 }
 
 /** Строка выбора выхода. */
-private fun MainActivity.option(title: String, note: String, warn: Boolean, on: Boolean, pick: () -> Unit): View =
+internal fun MainActivity.option(title: String, note: String, warn: Boolean, on: Boolean, pick: () -> Unit): View =
     hbox(12) {
         pad(14, 6)
         minimumHeight = dp(48)
@@ -211,7 +211,16 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
             addView(divider())
             addView(act("Проверить", "Отклик, выходной IP и страна", false) { checkProxies(listOf(p)) })
             addView(divider())
-            addView(act("Изменить", "Адрес, логин, UDP, группа, удалить", false) { form = { proxyEditView(p) }; render() })
+            // Сервер подписки меняет только её обновление (как на ПК); здесь — лишь «Блокировать UDP».
+            if (settings.groupOf(p.id)?.sub.orEmpty().isNotEmpty()) addView(act(
+                if (p.noUdp) "UDP заблокирован — разрешить" else "Блокировать UDP",
+                "Для серверов без UDP или если оператор режет UDP к прокси", false) {
+                save(settings.copy(groups = settings.groups.map { g ->
+                    g.copy(proxies = g.proxies.map { if (it.id == p.id) it.copy(noUdp = !it.noUdp) else it })
+                }))
+                render()
+            })
+            else addView(act("Изменить", "Адрес, логин, UDP, группа, удалить", false) { form = { proxyEditView(p) }; render() })
         })
     }
     dialog = sheet(if (added) "Добавлен: ${p.title}" else p.title, box)
@@ -404,8 +413,9 @@ internal fun MainActivity.pasteSheet() {
     })
     refresh()
     dialog = sheet("Добавить прокси", vbox(14) {
-        addView(segmented(listOf("Вставить", "Вручную"), 0) { i ->
+        addView(segmented(listOf("Вставить", "Вручную", "Подписка"), 0) { i ->
             if (i == 1) { dialog?.dismiss(); form = { proxyEditView(null) }; render() }
+            if (i == 2) { dialog?.dismiss(); form = { subFormView(null) }; render() }
         })
         addView(text("Ссылки или строки, по одной в строке: http://, socks5://, vless://, ip:порт:логин:пароль. Повторы не добавляются.",
             12f, C.MUTED))
@@ -420,6 +430,7 @@ private fun key(k: ProxyKind): String = when (k) {
     is ProxyKind.Http -> "h|${k.server.address.lowercase()}|${k.server.port}|${k.server.user}"
     is ProxyKind.Socks -> "s|${k.server.address.lowercase()}|${k.server.port}|${k.server.user}"
     is ProxyKind.VlessKind -> "v|${k.v.address.lowercase()}|${k.v.port}|${k.v.id}"
+    is ProxyKind.XrayRaw -> "x|${k.outbound}"
 }
 
 // ---------- Правило сайта ----------
@@ -609,7 +620,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
                 setOnClickListener { form = null; render() }
             }, LinearLayout.LayoutParams(dp(44), dp(44)))
             addView(text(p?.title ?: "Новый прокси", 22f, bold = true, lines = 1), lp(0, WRAP_CONTENT, 1f))
-            if (p != null && p.kind !is ProxyKind.VlessKind) addView(iconButton(R.drawable.ic_copy, "Копировать как ссылку") {
+            if (p != null && (p.kind is ProxyKind.Http || p.kind is ProxyKind.Socks)) addView(iconButton(R.drawable.ic_copy, "Копировать как ссылку") {
                 val s = (p.kind as? ProxyKind.Http)?.server ?: (p.kind as ProxyKind.Socks).server
                 val scheme = if (p.kind is ProxyKind.Http) "http" else "socks5"
                 val cred = if (s.user.isNotEmpty()) "${enc(s.user)}:${enc(s.pass)}@" else ""

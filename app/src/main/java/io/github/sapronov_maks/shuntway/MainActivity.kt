@@ -44,6 +44,8 @@ class MainActivity : Activity() {
     internal var homeFilter = 0
     internal var draftMode: Mode? = null
     internal var draftVpn: String? = null
+    /** Подписки, которые сейчас скачиваются. */
+    internal val subsUpdating = HashSet<String>()
     /** Итог «Проверить» / ход установки обновления (до закрытия окна). */
     internal var updateStatus: String? = null
     internal var rulesSites = false
@@ -95,6 +97,8 @@ class MainActivity : Activity() {
         Updater.maybeCheck(this) { if (form == null) render() }
         // Включённый прокси не бывает «не проверен».
         if (vpnOn()) checkActive(onlyUnchecked = true)
+        // Подписки — когда подошёл срок (только пока окно открыто).
+        updateDueSubs()
     }
 
     override fun onPause() {

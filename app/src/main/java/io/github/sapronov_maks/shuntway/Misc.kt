@@ -75,3 +75,14 @@ object Backup {
         }.onFailure { a.toast("Не читается: ${it.message}") }
     }
 }
+
+/**
+ * Свёрнутые группы на «Выходах» — только вид. Пока пользователь не трогал группу: свёрнута, если в ней больше
+ * 10 прокси или это повтор раздела подписки (у провайдера «Резервные» — те же серверы).
+ */
+object Fold {
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("fold", Context.MODE_PRIVATE)
+    fun folded(ctx: Context, id: String, size: Int, dup: Boolean): Boolean =
+        prefs(ctx).let { if (it.contains(id)) it.getBoolean(id, false) else size > 10 || dup }
+    fun set(ctx: Context, id: String, folded: Boolean) = prefs(ctx).edit().putBoolean(id, folded).apply()
+}

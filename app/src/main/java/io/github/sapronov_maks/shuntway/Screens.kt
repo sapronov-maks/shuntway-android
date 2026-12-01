@@ -61,25 +61,34 @@ internal fun MainActivity.targetPill(t: Target): View = when (t) {
     else -> pill(targetLabel(t), C.CHIP_TEXT, C.CHIP, 12f)
 }
 
-/** Проверка порциями по 8 — в фоне, только по кнопке. */
+/**
+ * Проверка по кнопке (и используемых — при включении): HTTP/SOCKS5 — по 8 одновременно напрямую; серверы через
+ * Xray (VLESS, подписки) — пачками по 40 одним временным Xray в `:check`, как «Проверить группу» на ПК.
+ */
 internal fun MainActivity.checkProxies(list: List<Proxy>) {
-    val todo = list.filter { it.id !in checking }
+    val todo = list.filter { it.id !in checking && !it.gone }
     if (todo.isEmpty()) return
     checking += todo.map { it.id }
     render()
-    val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
-    todo.forEach { p ->
-        pool.execute {
-            val c = Checker.check(this, p)
-            ui.post {
-                checking -= p.id
-                save(settings.withCheck(p.id, c), reload = false)
-                if (!c.ok) Journal.add(this, true, "Проверка: ${p.title} (${p.kind.typeName}) не ответил")
-                if (!isFinishing && form == null) render()
-            }
-        }
+    fun result(p: Proxy, c: Check) = ui.post {
+        checking -= p.id
+        save(settings.withCheck(p.id, c), reload = false)
+        if (!c.ok && p.id in settings.assignedIds()) Journal.add(this, true, "Проверка: ${p.title} (${p.kind.typeName}) не ответил")
+        if (!isFinishing && form == null) render()
     }
-    pool.shutdown()
+    val (viaXray, plain) = todo.partition { it.kind.core }
+    if (plain.isNotEmpty()) {
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        plain.forEach { p -> pool.execute { result(p, Checker.check(this, p)) } }
+        pool.shutdown()
+    }
+    if (viaXray.isNotEmpty()) Thread {
+        for (chunk in viaXray.chunked(40)) {
+            val got = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+            CheckService.checkMany(this, chunk) { p, c -> got += p.id; result(p, c) }
+            chunk.filter { it.id !in got }.forEach { result(it, Checker.failed()) }
+        }
+    }.start()
 }
 
 // ---------- Правила ----------

@@ -25,7 +25,7 @@ object Checker {
     fun check(ctx: Context, p: Proxy): Check = try {
         when (val k = p.kind) {
             // VLESS — в отдельном процессе `:check` (CheckService): Xray не остаётся в окне.
-            is ProxyKind.VlessKind -> CheckService.check(ctx, p)
+            is ProxyKind.VlessKind, is ProxyKind.XrayRaw -> CheckService.check(ctx, p)
             is ProxyKind.Http -> trace(k.server, http = true)
             is ProxyKind.Socks -> trace(k.server, http = false)
         }

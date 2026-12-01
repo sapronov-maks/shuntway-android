@@ -52,7 +52,7 @@ internal fun Settings.usedProxies(): List<Proxy> {
 }
 
 /** Назначенные — где-то выбранные (выход, приложения, сайты), как группа «Назначенные» на ПК. */
-private fun Settings.assigned(): Set<String> = buildSet {
+internal fun Settings.assignedIds(): Set<String> = buildSet {
     vpn?.let { add(it) }
     apps.forEach { (it.target as? Target.Via)?.let { t -> add(t.proxyId) } }
     sites.forEach { (it.target as? Target.Via)?.let { t -> add(t.proxyId) } }
@@ -288,32 +288,49 @@ private fun MainActivity.selectedAppsCard(): View = card {
     })
 }
 
-/** Список: «Назначенные» (где-то выбраны), затем группы; поиск и фильтр; не больше 200 строк сразу. */
-private fun MainActivity.exitRows(box: LinearLayout, on: Boolean) = with(box) {
+/**
+ * Список: «Назначенные» (где-то выбраны), затем группы; над разделами подписки — её строка (срок, трафик,
+ * обновить, настройки). Группы сворачиваются нажатием на заголовок (только вид; по умолчанию свёрнуты большие —
+ * больше 10 прокси — и повторы разделов подписки); при поиске найденное показывается развёрнутым.
+ * Не больше 200 строк прокси сразу.
+ */
+private fun MainActivity.exitRows(box: LinearLayout, on: Boolean): Unit = with(box) {
     removeAllViews()
     val s = settings
     val q = homeQuery.trim().lowercase()
-    val assigned = s.assigned()
+    val filtering = q.isNotEmpty() || homeFilter != 0
+    val assigned = s.assignedIds()
     fun shown(p: Proxy) = p.matches(q) && p.passes(homeFilter)
     var count = 0
     var found = 0
-    fun section(title: String, group: Group?, list: List<Proxy>) {
+    fun section(title: String, foldId: String, group: Group?, list: List<Proxy>, note: String = "") {
         found += list.size
         if (count >= LIMIT) return
+        val folded = !filtering && Fold.folded(this@exitRows, foldId, group?.proxies?.size ?: list.size, group?.sameAs.orEmpty().isNotEmpty())
         if (childCount > 0) addView(divider())
         addView(hbox(8) {
             setBackgroundColor(C.SURFACE2)
-            pad(14, 4, 4, 4)
-            minimumHeight = dp(36)
+            pad(10, 4, 4, 4)
+            minimumHeight = dp(44)
             gravity = Gravity.CENTER_VERTICAL
-            addView(text("$title · ${list.size}", 12f, C.MUTED, bold = true), lp(0, WRAP_CONTENT, 1f))
+            background = pressable(ColorDrawable(C.SURFACE2), 0)
+            contentDescription = "$title, ${list.size}, " + if (folded) "свёрнута" else "развёрнута"
+            addView(icon(R.drawable.ic_chevron, C.MUTED, 16).apply { rotation = if (folded) 0f else 90f })
+            addView(vbox(1) {
+                addView(text("$title · ${list.size}", 13f, C.CHIP_TEXT, bold = true, lines = 1))
+                if (note.isNotEmpty()) addView(text(note, 11f, C.FAINT, lines = 1))
+            }, lp(0, WRAP_CONTENT, 1f))
+            setOnClickListener {
+                if (!filtering) { Fold.set(this@exitRows, foldId, !folded); exitRows(box, on) }
+            }
             if (group != null) addView(FrameLayout(context).apply {
-                contentDescription = "Группа «${group.name}»: переименовать, удалить"
+                contentDescription = "Группа «${group.name}»: действия"
                 background = pressable(ColorDrawable(0), 18)
-                addView(text("⋯", 18f, C.MUTED).apply { gravity = Gravity.CENTER }, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
+                addView(text("⋯", 18f, C.MUTED).apply { gravity = Gravity.CENTER }, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
                 setOnClickListener { groupMenu(group) }
-            }, LinearLayout.LayoutParams(dp(40), dp(36)))
+            }, LinearLayout.LayoutParams(dp(44), dp(40)))
         })
+        if (folded) return
         for (p in list) {
             if (count >= LIMIT) return
             addView(divider())
@@ -322,13 +339,106 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean) = with(box) {
         }
     }
     val top = s.proxies.filter { it.id in assigned && shown(it) }
-    if (top.isNotEmpty()) section("Назначенные", null, top)
+    if (top.isNotEmpty()) section("Назначенные", "assigned", null, top)
+    val headed = HashSet<String>()
     for (g in s.groups) {
+        if (g.sub.isNotEmpty() && headed.add(g.sub)) s.subs.firstOrNull { it.id == g.sub }?.let { sub ->
+            if (childCount > 0) addView(divider())
+            addView(subRow(sub, on))
+        }
         val list = g.proxies.filter { it.id !in assigned && shown(it) }
-        if (list.isNotEmpty() || (q.isEmpty() && homeFilter == 0 && g.proxies.none { it.id in assigned })) section(g.name, g, list)
+        if (list.isEmpty() && filtering) continue
+        section(g.name, g.id, g, list, if (g.sameAs.isNotEmpty()) "те же серверы, что «${g.sameAs}»" else "")
     }
-    if (found == 0) addView(text("Ничего не найдено", 14f, C.MUTED).apply { pad(14, 14) })
-    if (found > count) addView(text("Показаны $count из $found — уточните поиск", 13f, C.MUTED).apply { pad(14, 14) })
+    // Подписка без групп (ещё не скачалась или ошибка) — её строка всё равно видна.
+    for (sub in s.subs) if (sub.id !in headed) {
+        if (childCount > 0) addView(divider())
+        addView(subRow(sub, on))
+    }
+    if (found == 0 && filtering) addView(text("Ничего не найдено", 14f, C.MUTED).apply { pad(14, 14) })
+    if (found > count && filtering) addView(text("Показаны $count из $found — уточните поиск", 13f, C.MUTED).apply { pad(14, 14) })
+}
+
+/** Строка подписки: название, срок и трафик / ошибка, «Обновить», «Настройки». */
+private fun MainActivity.subRow(sub: Subscription, on: Boolean): View = hbox(6) {
+    setBackgroundColor(C.ACCENT_BG)
+    pad(14, 8, 4, 8)
+    gravity = Gravity.CENTER_VERTICAL
+    addView(vbox(2) {
+        addView(text("Подписка «${sub.title}»", 14f, C.TEXT, bold = true, lines = 1))
+        val busy = sub.id in subsUpdating
+        val line = when {
+            busy -> "обновление…"
+            sub.error.isNotEmpty() -> sub.error
+            sub.updated == 0L -> "ещё не загружена"
+            else -> subLine(sub)
+        }
+        addView(text(line, 12f, if (sub.error.isNotEmpty() && !busy) C.WARN else C.MUTED, lines = 2))
+    }, lp(0, WRAP_CONTENT, 1f))
+    addView(FrameLayout(context).apply {
+        contentDescription = "Обновить подписку"
+        background = pressable(ColorDrawable(0), 22)
+        addView(icon(R.drawable.ic_refresh, C.ACCENT, 18), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        setOnClickListener { updateSub(sub.id, manual = true) }
+    }, LinearLayout.LayoutParams(dp(44), dp(44)))
+    addView(FrameLayout(context).apply {
+        contentDescription = "Настройки подписки"
+        background = pressable(ColorDrawable(0), 22)
+        addView(icon(R.drawable.ic_sliders, C.MUTED, 18), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        setOnClickListener { form = { subFormView(sub) }; render() }
+    }, LinearLayout.LayoutParams(dp(44), dp(44)))
+}
+
+/** «до 23.03.2027 · 431 ГБ из ∞ · обновлено 12:40». */
+internal fun subLine(sub: Subscription): String {
+    val parts = mutableListOf<String>()
+    if (sub.info.expire > 0) parts += "до " + java.text.SimpleDateFormat("dd.MM.yyyy", java.util.Locale.ROOT)
+        .format(java.util.Date(sub.info.expire * 1000))
+    val used = sub.info.upload + sub.info.download
+    if (used > 0 || sub.info.total > 0) parts += gb(used) + if (sub.info.total > 0) " из ${gb(sub.info.total)}" else ""
+    if (sub.updated > 0) parts += "обновлено " + java.text.SimpleDateFormat("dd.MM HH:mm", java.util.Locale.ROOT)
+        .format(java.util.Date(sub.updated * 1000))
+    return parts.joinToString(" · ")
+}
+
+private fun gb(b: Long): String = if (b >= 1L shl 30) "%.0f ГБ".format(b / 1073741824.0) else "%.0f МБ".format(b / 1048576.0)
+
+/** Обновить подписку (не в главном потоке); ошибка — старые серверы остаются, у подписки видна ошибка. */
+internal fun MainActivity.updateSub(id: String, manual: Boolean) {
+    if (id in subsUpdating) return
+    val sub = settings.subs.firstOrNull { it.id == id } ?: return
+    subsUpdating += id
+    if (form == null) render()
+    Thread {
+        val now = System.currentTimeMillis() / 1000
+        val res = runCatching { Subs.fetch(sub) }
+        ui.post {
+            subsUpdating -= id
+            val cur = settings
+            if (cur.subs.none { it.id == id }) return@post
+            res.onSuccess { f ->
+                val (next, m) = Subs.merge(cur, id, f, now)
+                // Перечитать в VPN: сменил провайдер сервер выхода — туннель переподнимется; иначе не трогается.
+                save(next)
+                Journal.add(this, false, "Подписка «${next.subs.first { it.id == id }.title}»: серверов ${m.servers}" +
+                    (if (m.added > 0) ", новых ${m.added}" else "") + (if (m.changed > 0) ", изменилось ${m.changed}" else "") +
+                    (if (m.gone > 0) ", пропало (оставлены — на них правила) ${m.gone}" else ""))
+                if (manual) toast("Подписка обновлена: серверов ${m.servers}")
+            }.onFailure { e ->
+                val err = e.message ?: e.javaClass.simpleName
+                save(cur.copy(subs = cur.subs.map { if (it.id == id) it.copy(tried = now, error = err) else it }), reload = false)
+                Journal.add(this, true, "Подписка «${sub.title}»: $err")
+                if (manual) toast("Подписка: $err")
+            }
+            if (!isFinishing && (form == null || manual)) render()
+        }
+    }.start()
+}
+
+/** При открытии окна: подписки, у которых подошёл срок обновления (в фоне ничего не обновляется). */
+internal fun MainActivity.updateDueSubs() {
+    val now = System.currentTimeMillis() / 1000
+    settings.subs.forEach { s -> s.due()?.let { if (it <= now) updateSub(s.id, manual = false) } }
 }
 
 private const val LIMIT = 200
@@ -362,7 +472,8 @@ private fun MainActivity.exitRow(p: Proxy, on: Boolean): View {
                     if (isNext) addView(pill("будет", C.WARN, C.WARN_BG))
                     if (!p.udp) addView(pill("без UDP", C.WARN, C.WARN_BG))
                 })
-                addView(text(checkLine(p), 12f, if (p.check?.ok == false) C.WARN else C.MUTED, mono = true, lines = 1))
+                addView(text(if (p.gone) "нет в подписке — выберите другой" else checkLine(p), 12f,
+                    if (p.gone || p.check?.ok == false) C.WARN else C.MUTED, mono = true, lines = 1))
             }, lp(0, WRAP_CONTENT, 1f))
             contentDescription = "${p.title}, ${checkLine(p)}"
             setOnClickListener { pickExit(p, on) }
@@ -382,6 +493,7 @@ private fun MainActivity.exitRow(p: Proxy, on: Boolean): View {
  * «Включить»). В «Всё напрямую, кроме…» выхода нет — выходы приложений задаются в «Правилах».
  */
 private fun MainActivity.pickExit(p: Proxy, on: Boolean) {
+    if (p.gone) { toast("Этого сервера больше нет в подписке"); return }
     if (!draftModeNow.viaVpn) {
         toast("В режиме «${Mode.SELECTED.title}» выход у каждого приложения — в «Правилах»")
         return
@@ -391,6 +503,7 @@ private fun MainActivity.pickExit(p: Proxy, on: Boolean) {
 }
 
 internal fun MainActivity.groupMenu(g: Group) {
+    if (g.sub.isNotEmpty()) { subGroupMenu(g); return }
     android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
         .setTitle(g.name)
         .setItems(arrayOf("Проверить группу", "Переименовать", "Удалить группу")) { _, which ->
@@ -406,6 +519,33 @@ internal fun MainActivity.groupMenu(g: Group) {
                     var s = settings
                     g.proxies.forEach { s = s.withoutProxy(it.id) }
                     save(s.copy(groups = s.groups.filter { it.id != g.id }))
+                    render()
+                }
+            }
+        }.show()
+}
+
+/** Раздел подписки: проверить, переименовать (обновление имя не трогает), не брать раздел. */
+private fun MainActivity.subGroupMenu(g: Group) {
+    android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        .setTitle(g.name)
+        .setItems(arrayOf("Проверить группу", "Переименовать", "Обновить подписку", "Не брать этот раздел")) { _, which ->
+            when (which) {
+                0 -> checkProxies(g.proxies)
+                1 -> ask("Название группы", g.name, "Сохранить") { n ->
+                    if (n.isNotEmpty()) {
+                        save(settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(name = n) else it }), reload = false)
+                        render()
+                    }
+                }
+                2 -> updateSub(g.sub, manual = true)
+                else -> confirm("Не брать «${g.name}»?", "Раздел уберётся и не вернётся при обновлении (вернуть — в настройках " +
+                    "подписки). Правила на его серверы станут «по умолчанию».", "Убрать") {
+                    var s = settings
+                    g.proxies.forEach { s = s.withoutProxy(it.id) }
+                    s = s.copy(groups = s.groups.filter { it.id != g.id },
+                        subs = s.subs.map { if (it.id == g.sub) it.copy(off = (it.off + g.section).distinct()) else it })
+                    save(s)
                     render()
                 }
             }

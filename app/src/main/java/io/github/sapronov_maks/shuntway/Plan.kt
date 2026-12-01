@@ -57,7 +57,7 @@ class Plan private constructor(
                     is ProxyKind.Http -> Exit(Native.EXIT_HTTP, k.server.address, k.server.port, k.server.user, k.server.pass, p.title)
                     is ProxyKind.Socks -> Exit(socksType(p), k.server.address, k.server.port, k.server.user, k.server.pass, p.title)
                     // Адрес входа Xray — ниже, когда известны свободные порты.
-                    is ProxyKind.VlessKind -> Exit(socksType(p), "", 0, "", "", p.title)
+                    is ProxyKind.VlessKind, is ProxyKind.XrayRaw -> Exit(socksType(p), "", 0, "", "", p.title)
                 }
                 if (k.core) {
                     coreProxies += p

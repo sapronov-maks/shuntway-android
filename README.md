@@ -21,6 +21,13 @@ The interface is in Russian.
   it the exit. While the VPN is on, a different mode or exit applies only when you tap **Switch**. Latency is one
   round trip through the proxy; the proxies in use are checked when you turn the VPN on or switch, others only by
   button.
+- **Subscriptions**, as in the Windows version: a provider link, "Present as" (Happ by default / INCY / Shuntway /
+  your own User-Agent) and a device ID (by default derived from the phone ID; enter an ID already in use so as not to
+  take another device slot). Each section of the subscription becomes a group; servers from Happ-style JSON are kept
+  as whole Xray outbounds. Expiry and traffic are shown. Updated when you open the app and it is due (as the
+  provider asks, or every 3/6/12/24 h) and by button — never in the background. A group is checked with one
+  temporary Xray.
+- **Groups collapse** with a tap on the header; big groups start collapsed.
 - **Add proxy**: paste links, one or many (`http://…`, `socks5://…`, `vless://…`, `login:password@ip:port`,
   `ip:port:login:password`), or fill in the fields on the **Manually** tab. Groups.
 - **Block UDP** for a SOCKS5 or VLESS proxy: for servers without UDP or when the mobile network blocks UDP to the
