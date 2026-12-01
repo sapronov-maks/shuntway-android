@@ -372,17 +372,18 @@ internal fun MainActivity.settingsView(): View = page {
         "прокси проверяются только кнопкой и при включении или «Переключить», соединения не держатся, пока нет трафика.", 12f, C.MUTED))
 
     // Как на ПК: «Поддержать» и нижняя строка с версией и ссылкой на GitHub.
+    // Как на ПК: «Поддержать проект» — текст и кнопка «Поддержать…» (страница в браузере).
+    addView(section("Поддержать проект"))
+    addView(card {
+        addView(vbox(12) {
+            pad(14, 12, 14, 14)
+            addView(text("Shuntway бесплатная, без рекламы и телеметрии. Если она вам пригодилась, можно поддержать её " +
+                "развитие картой или криптовалютой.", 14f, C.TEXT))
+            addView(primary("Поддержать…") { openLink(SUPPORT_URL) }, lp())
+        })
+    })
     addView(section("Проект"))
     addView(card {
-        addView(row({ openLink(SUPPORT_URL) }) {
-            addView(vbox(2) {
-                addView(text("Поддержать проект", 15f, bold = true))
-                addView(text("Shuntway бесплатная, без рекламы и телеметрии. Если пригодилась — картой или криптовалютой.",
-                    12f, C.MUTED))
-            }, lp(0, WRAP_CONTENT, 1f))
-            addView(icon(R.drawable.ic_external, 0xFF6E747C.toInt(), 18))
-        })
-        addView(divider())
         addView(row({ openLink(REPO_URL) }) {
             addView(text("Исходный код — GitHub", 15f), lp(0, WRAP_CONTENT, 1f))
             addView(icon(R.drawable.ic_external, 0xFF6E747C.toInt(), 18))
@@ -392,10 +393,10 @@ internal fun MainActivity.settingsView(): View = page {
         lp().apply { topMargin = dp(4) })
 }
 
-private const val SUPPORT_URL = "https://sapronov-maks.github.io/shuntway/support.html"
+internal const val SUPPORT_URL = "https://sapronov-maks.github.io/shuntway/support.html"
 private const val REPO_URL = "https://github.com/sapronov-maks/shuntway-android"
 
-private fun MainActivity.openLink(url: String) {
+internal fun MainActivity.openLink(url: String) {
     runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
         .onFailure { toast("Не открылось: $url") }
 }

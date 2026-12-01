@@ -132,6 +132,22 @@ internal fun MainActivity.homeView(): View {
             })
         }
 
+        // Верхняя строка, как у окна на ПК: название и «♡ Поддержать» (тонкая рамка, страница в браузере).
+        addView(hbox(8) {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(text(getString(R.string.app_name), 15f, C.MUTED, bold = true), lp(0, WRAP_CONTENT, 1f))
+            addView(hbox(6) {
+                gravity = Gravity.CENTER_VERTICAL
+                pad(11, 0, 13, 0)
+                minimumHeight = dp(36)
+                background = pressable(shape(0, 18, C.BORDER), 18)
+                contentDescription = "Поддержать проект"
+                addView(icon(R.drawable.ic_heart, 0xFFD77A8E.toInt(), 15))
+                addView(text("Поддержать", 13f, C.MUTED))
+                setOnClickListener { openLink(SUPPORT_URL) }
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)))
+        })
+
         // Шапка: режим и включение — как справа вверху на ПК.
         addView(hbox(8) {
             addView(modeButton(on), lp(0, dp(48), 1f))
