@@ -25,7 +25,7 @@ object Checker {
     fun check(ctx: Context, p: Proxy): Check = try {
         when (val k = p.kind) {
             // VLESS — в отдельном процессе `:check` (CheckService): Xray не остаётся в окне.
-            is ProxyKind.VlessKind, is ProxyKind.XrayRaw -> CheckService.check(ctx, p)
+            is ProxyKind.VlessKind, is ProxyKind.XrayRaw -> CheckService.check(ctx, p) ?: failed()
             is ProxyKind.Http -> trace(k.server, http = true)
             is ProxyKind.Socks -> trace(k.server, http = false)
         }
@@ -53,6 +53,7 @@ object Checker {
             val tls = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                 .createSocket(sock, HOST, 443, true) as SSLSocket
             tls.use {
+                it.sslParameters = it.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
                 it.startHandshake()
                 val t0 = System.nanoTime()
                 it.outputStream.write("GET /cdn-cgi/trace HTTP/1.1\r\nHost: $HOST\r\nConnection: close\r\n\r\n".toByteArray())
@@ -60,7 +61,7 @@ object Checker {
                 val first = it.inputStream.read()
                 val ms = ((System.nanoTime() - t0) / 1_000_000).toInt()
                 if (first < 0) throw IllegalStateException("нет ответа")
-                val body = (byteArrayOf(first.toByte()) + it.inputStream.readBytes()).toString(Charsets.UTF_8)
+                val body = (byteArrayOf(first.toByte()) + it.inputStream.readNBytes(64 * 1024)).toString(Charsets.UTF_8)
                 val ip = Regex("(?m)^ip=(.+)$").find(body)?.groupValues?.get(1)?.trim().orEmpty()
                 val loc = Regex("(?m)^loc=(.+)$").find(body)?.groupValues?.get(1)?.trim().orEmpty()
                 return Check(ip.isNotEmpty(), ms, ip, loc, at)

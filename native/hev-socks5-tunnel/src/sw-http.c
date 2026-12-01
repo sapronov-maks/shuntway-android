@@ -5,6 +5,7 @@
  ============================================================================
  */
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -74,6 +75,14 @@ target (const HevSocks5Addr *addr, char *out, size_t cap)
         break;
     case HEV_SOCKS5_ADDR_TYPE_NAME: {
         const uint8_t *p = addr->domain.addr + addr->domain.len;
+        int i;
+        /* Имя попадает в строку запроса: только буквы, цифры, «.-_» — перевод
+         * строки в имени (запрос DNS от любого приложения) не допишет заголовок. */
+        for (i = 0; i < addr->domain.len; i++) {
+            uint8_t c = addr->domain.addr[i];
+            if (!(isalnum (c) || c == '.' || c == '-' || c == '_'))
+                return -1;
+        }
         port = (p[0] << 8) | p[1];
         n = snprintf (out, cap, "%.*s:%u", addr->domain.len,
                       (const char *)addr->domain.addr, port);
@@ -102,7 +111,7 @@ read_header (HevSocks5 *s5, char *buf, size_t cap)
             char *end;
 
             buf[n] = '\0';
-            end = strstr (buf, "\r\n\r\n");
+            end = memmem (buf, n, "\r\n\r\n", 4);
             if (end) {
                 size_t hlen = end - buf + 4;
                 ssize_t r = hev_task_io_socket_recv (

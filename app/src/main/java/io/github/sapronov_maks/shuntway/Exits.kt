@@ -49,7 +49,8 @@ internal fun Settings.usedProxies(): List<Proxy> {
         apps.forEach { (it.target as? Target.Via)?.let { t -> ids += t.proxyId } }
         sites.forEach { (it.target as? Target.Via)?.let { t -> ids += t.proxyId } }
     }
-    return ids.flatMap { id -> autoGroup(id)?.proxies?.filter { !it.gone } ?: listOfNotNull(proxy(id)) }.distinctBy { it.id }
+    // У «Авто» — только кандидаты, которые реально в работе (до 16, как в Plan), а не вся группа.
+    return ids.flatMap { id -> autoGroup(id)?.autoCandidates()?.take(16) ?: listOfNotNull(proxy(id)) }.distinctBy { it.id }
 }
 
 /** Назначенные — где-то выбранные (выход, приложения, сайты), как группа «Назначенные» на ПК. */
@@ -66,7 +67,8 @@ internal fun Settings.assignedIds(): Set<String> = buildSet {
 internal fun MainActivity.checkActive(onlyUnchecked: Boolean = false) {
     val list = settings.usedProxies().filter { !onlyUnchecked || it.check == null }
     if (list.isEmpty()) return
-    // После проверки — у групп с «Авто» лучший сервер в начало; VPN перечитает (туннель — только если порядок сменился).
+    // После проверки — у групп с «Авто» лучший сервер в начало; VPN перечитает и сменит сервер на ходу, туннель
+    // не пересобирается (кроме случая, когда сменился сам набор кандидатов).
     checkProxies(list) {
         val used = settings.assignedIds()
         var changed = false
@@ -112,13 +114,16 @@ internal fun MainActivity.homeView(): View {
     val state = control.state()
     if (state != null && state.has("always_on")) AlwaysOn.set(this, state.optBoolean("always_on"), state.optBoolean("lockdown"))
     val failing = state?.optJSONArray("failing")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+    val autosDown = state?.optJSONArray("autos_down")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
     autoNow = state?.optJSONObject("autos")?.let { o -> o.keys().asSequence().associateWith { o.optString(it) } } ?: emptyMap()
     val mainExit = if (s.mode.viaVpn) s.proxy(s.vpn) else null
     val mainAuto = if (s.mode.viaVpn) s.autoGroup(s.vpn) else null
     val badExit = when {
         !on || pend -> null
         mainExit != null && mainExit.title in failing -> mainExit.title
+        mainAuto != null && mainAuto.autoId in autosDown -> "«Авто — ${mainAuto.name}»: ни один сервер"
         s.mode == Mode.SELECTED -> failing.firstOrNull()
+            ?: autosDown.firstNotNullOfOrNull { id -> s.autoGroup(id)?.let { "«Авто — ${it.name}»: ни один сервер" } }
         else -> null
     }
     val error = st.state == Status.State.ERROR

@@ -16,8 +16,15 @@ object Status {
     /** «ON» пишет только служба VPN — вместе с номером своего процесса (pid). */
     fun write(ctx: Context, state: State, text: String) {
         runCatching {
-            file(ctx).writeText(JSONObject().put("state", state.name).put("text", text)
-                .put("pid", android.os.Process.myPid()).toString())
+            val payload = JSONObject().put("state", state.name).put("text", text)
+                .put("pid", android.os.Process.myPid()).toString()
+            val f = file(ctx)
+            val tmp = File(f.parentFile, "status.json.tmp")
+            tmp.writeText(payload)
+            if (!tmp.renameTo(f)) {
+                tmp.delete()
+                f.writeText(payload)
+            }
         }
     }
 

@@ -71,12 +71,33 @@ internal fun MainActivity.checkProxies(list: List<Proxy>, then: (() -> Unit)? = 
     checking += todo.map { it.id }
     render()
     var left = todo.size
-    fun result(p: Proxy, c: Check) = ui.post {
-        checking -= p.id
-        save(settings.withCheck(p.id, c), reload = false)
-        if (!c.ok && p.id in settings.assignedIds()) Journal.add(this, true, "Проверка: ${p.title} (${p.kind.typeName}) не ответил")
-        if (--left == 0) then?.invoke()
+    // Итоги копятся и сохраняются (файл + экран) не чаще раза в полсекунды, а не после каждого прокси.
+    val done = LinkedHashMap<String, Check>()
+    var flushAt = false
+    fun flush() {
+        flushAt = false
+        if (done.isNotEmpty()) {
+            var s = settings
+            done.forEach { (id, c) -> s = s.withCheck(id, c) }
+            done.clear()
+            save(s, reload = false)
+        }
         if (!isFinishing && form == null) render()
+    }
+    // c == null — проверить не дали (окно ушло в фон): итога нет, «проверка…» снимается.
+    fun result(p: Proxy, c: Check?) = ui.post {
+        checking -= p.id
+        if (c != null) {
+            done[p.id] = c
+            if (!c.ok && p.id in settings.assignedIds()) Journal.add(this, true, "Проверка: ${p.title} (${p.kind.typeName}) не ответил")
+        }
+        if (--left == 0) {
+            flush()
+            then?.invoke()
+        } else if (!flushAt) {
+            flushAt = true
+            ui.postDelayed({ if (flushAt) flush() }, 500)
+        }
     }
     val (viaXray, plain) = todo.partition { it.kind.core }
     if (plain.isNotEmpty()) {
@@ -87,8 +108,8 @@ internal fun MainActivity.checkProxies(list: List<Proxy>, then: (() -> Unit)? = 
     if (viaXray.isNotEmpty()) Thread {
         for (chunk in viaXray.chunked(40)) {
             val got = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-            CheckService.checkMany(this, chunk) { p, c -> got += p.id; result(p, c) }
-            chunk.filter { it.id !in got }.forEach { result(it, Checker.failed()) }
+            val started = CheckService.checkMany(this, chunk) { p, c -> got += p.id; result(p, c) }
+            chunk.filter { it.id !in got }.forEach { result(it, if (started) Checker.failed() else null) }
         }
     }.start()
 }
@@ -139,7 +160,7 @@ private fun MainActivity.appsBlock(box: LinearLayout) = with(box) {
             if (i > 0) list.addView(divider())
             list.addView(row({ appExit(pkg, label) }) {
                 addView(ImageView(context).apply {
-                    Apps.icon(this@appsBlock, pkg)?.let(::setImageDrawable)
+                    Apps.iconInto(this@appsBlock, pkg, this)
                 }, LinearLayout.LayoutParams(dp(40), dp(40)))
                 addView(vbox(2) {
                     addView(text(label, 15f, bold = true, lines = 1))
@@ -196,17 +217,30 @@ private fun MainActivity.sitesBlock(box: LinearLayout) = with(box) {
 
 // ---------- Соединения ----------
 
+private const val CONN_LIST = "conn-list"
+private const val CONN_MAX = 200
+
 private val connTick = object : Runnable {
     var act: MainActivity? = null
     override fun run() {
         val a = act ?: return
-        if (a.tab != MainActivity.Tab.CONNECTIONS || a.form != null) return
-        if (!a.connPaused) {
-            val fresh = a.control.drain()
-            if (fresh.length() > 0) {
-                for (i in 0 until fresh.length()) a.connRows.add(0, fresh.getJSONObject(i))
-                while (a.connRows.size > 200) a.connRows.removeAt(a.connRows.size - 1)
-                a.render()
+        // Ушли с экрана, открыли форму или пауза — сбор останавливается (служба больше не спрашивает Android
+        // о каждом соединении); вернутся на экран — начнётся снова.
+        if (a.tab != MainActivity.Tab.CONNECTIONS || a.form != null || a.connPaused) {
+            a.stopConnections()
+            return
+        }
+        val fresh = a.control.drain()
+        if (fresh.length() > 0) {
+            val list = a.window.decorView.findViewWithTag<android.widget.LinearLayout>(CONN_LIST)
+            val wasEmpty = a.connRows.isEmpty()
+            for (i in 0 until fresh.length()) a.connRows.add(0, fresh.getJSONObject(i))
+            while (a.connRows.size > CONN_MAX) a.connRows.removeAt(a.connRows.size - 1)
+            if (list == null || wasEmpty) a.render()
+            else {
+                // Только новые строки сверху (а не весь экран заново): 200 карточек раз в секунду — дорого.
+                for (i in fresh.length() - 1 downTo 0) list.addView(a.connRow(fresh.getJSONObject(i)), 0)
+                while (list.childCount > CONN_MAX) list.removeViewAt(list.childCount - 1)
             }
         }
         a.ui.postDelayed(this, 1000)
@@ -221,7 +255,7 @@ internal fun MainActivity.stopConnections() {
 
 internal fun MainActivity.connectionsView(): View {
     val on = vpnOn()
-    if (on && connTick.act == null) {
+    if (on && !connPaused && connTick.act == null) {
         // Собираем, только пока открыт этот экран.
         control.watch(true)
         connTick.act = this
@@ -231,7 +265,9 @@ internal fun MainActivity.connectionsView(): View {
         addView(hbox(8) {
             addView(title("Соединения"), lp(0, WRAP_CONTENT, 1f))
             addView(iconButton(if (connPaused) R.drawable.ic_play else R.drawable.ic_pause, if (connPaused) "Продолжить" else "Пауза") {
-                connPaused = !connPaused; render()
+                connPaused = !connPaused
+                if (connPaused) stopConnections()
+                render()
             })
         })
         addView(hbox(8) {
@@ -240,7 +276,10 @@ internal fun MainActivity.connectionsView(): View {
                 else "VPN выключен — соединений нет", 12f, C.MUTED), lp(0, WRAP_CONTENT, 1f))
         })
         if (connRows.isEmpty() && on) addView(text("Пока ничего. Откройте любое приложение, которое идёт через VPN.", 14f, C.MUTED))
-        connRows.forEach { r -> addView(connRow(r)) }
+        addView(vbox(8) {
+            tag = CONN_LIST
+            connRows.forEach { r -> addView(connRow(r)) }
+        })
     }
 }
 

@@ -47,6 +47,7 @@
 
 #include "hev-socks5-tunnel.h"
 #include "sw-direct.h"
+#include "sw-exits.h"
 
 enum
 {
@@ -88,10 +89,54 @@ task_io_yielder (HevTaskYieldType type, void *data)
     return READ_ONCE (run) ? 0 : -1;
 }
 
+/*
+ * shuntway: таймер lwIP (4 раза в секунду) нужен, только пока у TCP есть что
+ * ждать: неподтверждённые или неотправленные данные, отложенный ACK, закрытие.
+ * Иначе — «припаркован» до первого пакета в любую сторону, даже если открыты
+ * соединения (мессенджеры, push держат их часами).
+ */
+static int timer_parked;
+
+static void
+timer_kick (void)
+{
+    if (timer_parked) {
+        timer_parked = 0;
+        hev_task_wakeup (task_lwip_timer);
+    }
+}
+
+static int
+tcp_all_idle (void)
+{
+    struct tcp_pcb *pcb;
+
+    for (pcb = tcp_active_pcbs; pcb; pcb = pcb->next) {
+        if (pcb->state != ESTABLISHED)
+            return 0;
+        if (pcb->unsent || pcb->unacked || pcb->refused_data)
+            return 0;
+#if TCP_QUEUE_OOSEQ
+        if (pcb->ooseq)
+            return 0;
+#endif
+        if (pcb->flags &
+            (TF_ACK_DELAY | TF_ACK_NOW | TF_CLOSEPEND | TF_NAGLEMEMERR))
+            return 0;
+        if (pcb->persist_backoff)
+            return 0;
+    }
+    /* TIME-WAIT подождёт до следующего пакета: lwIP сам заберёт старые,
+     * если понадобятся. */
+    return 1;
+}
+
 static err_t
 netif_output_handler (struct netif *netif, struct pbuf *p)
 {
     ssize_t s;
+
+    timer_kick ();
 
     s = hev_tunnel_write (tun_fd, p);
     if (s <= 0) {
@@ -455,6 +500,7 @@ lwip_io_task_entry (void *data)
         if (netif->input (buf, netif) != ERR_OK)
             pbuf_free (buf);
         hev_task_mutex_unlock (&mutex);
+        timer_kick ();
 
         /*
          * Let the UDP sessions forward what has been received so far, instead
@@ -477,6 +523,8 @@ lwip_timer_task_entry (void *data)
     LOG_D ("socks5 tunnel timer task run");
 
     for (i = 1; READ_ONCE (run); i++) {
+        int busy;
+
         hev_task_mutex_lock (&mutex);
         tcp_tmr ();
 
@@ -491,16 +539,21 @@ lwip_timer_task_entry (void *data)
 #endif
 #endif
         }
+        busy = evicted_count ||
+               (hev_list_first (&session_set) && !tcp_all_idle ());
         hev_task_mutex_unlock (&mutex);
 
-        if (hev_list_first (&session_set) || evicted_count)
+        if (busy)
             hev_task_sleep (TCP_TMR_INTERVAL);
         else {
 #if defined(__GLIBC__) && !defined(ENABLE_LIBRARY)
             /* Release free memory from the heap */
-            malloc_trim (0);
+            if (!hev_list_first (&session_set))
+                malloc_trim (0);
 #endif
+            timer_parked = 1;
             hev_task_yield (HEV_TASK_WAITIO);
+            timer_parked = 0;
         }
     }
 }
@@ -882,6 +935,13 @@ hev_socks5_tunnel_run (void)
     if (atomic_fetch_and (&tsync, ~SYNC_STOP) & SYNC_STOP)
         return 0;
 
+    /* shuntway: выход «напрямую» (если нужен) — до первых сессий. Не поднялся —
+     * туннель не запускается: иначе всё «напрямую» молча шло бы в блок. */
+    if (sw_direct_start () < 0) {
+        LOG_E ("sw direct start");
+        return -1;
+    }
+
     task_event = hev_task_ref (task_event);
     hev_task_run (task_event, event_task_entry, NULL);
 
@@ -891,9 +951,8 @@ hev_socks5_tunnel_run (void)
     task_lwip_timer = hev_task_ref (task_lwip_timer);
     hev_task_run (task_lwip_timer, lwip_timer_task_entry, NULL);
 
-    /* shuntway: выход «напрямую» (если нужен) — до первых сессий. */
-    if (sw_direct_start () < 0)
-        LOG_E ("sw direct start");
+    /* shuntway: туннель готов — служба VPN может считать его включённым. */
+    sw_exits_ready (1);
 
     WRITE_ONCE (run, 1);
     hev_task_system_run ();

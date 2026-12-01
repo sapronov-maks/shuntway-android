@@ -89,6 +89,7 @@ class MainActivity : Activity() {
 
         if (savedInstanceState == null && FirstRun.needed(this)) form = { firstRunView() }
         render()
+        Apps.warm(this)
     }
 
     override fun onResume() {
@@ -139,7 +140,16 @@ class MainActivity : Activity() {
         render()
     }
 
+    /** Что было на экране при прошлой отрисовке: тот же раздел / форма — прокрутка и поле ввода сохраняются. */
+    private var shown: Any? = null
+
     fun render() {
+        val what: Any = form ?: tab
+        val same = what == shown
+        val oldScroll = if (same) content.firstScroll()?.scrollY ?: 0 else 0
+        val focus = if (same) currentFocus as? android.widget.EditText else null
+        val focusHint = focus?.hint?.toString()
+        val focusSel = focus?.selectionStart ?: 0
         content.removeAllViews()
         val v = form?.invoke() ?: when (tab) {
             Tab.HOME -> homeView()
@@ -148,8 +158,33 @@ class MainActivity : Activity() {
             Tab.SETTINGS -> settingsView()
         }
         content.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        shown = what
+        // Перерисовка (итог проверки, «Соединения») не сбрасывает прокрутку и не уводит из поиска.
+        if (oldScroll > 0) v.firstScroll()?.let { sv -> sv.post { sv.scrollTo(0, oldScroll) } }
+        if (focusHint != null) v.findEditText(focusHint)?.let { f ->
+            f.requestFocus()
+            f.setSelection(focusSel.coerceIn(0, f.text.length))
+        }
         renderNav()
         syncBack()
+    }
+
+    private fun View.firstScroll(): android.widget.ScrollView? = when (this) {
+        is android.widget.ScrollView -> this
+        is android.view.ViewGroup -> (0 until childCount).firstNotNullOfOrNull { getChildAt(it).firstScroll() }
+        else -> null
+    }
+
+    private fun View.findEditText(hint: String): android.widget.EditText? = when {
+        this is android.widget.EditText -> takeIf { it.hint?.toString() == hint }
+        this is android.view.ViewGroup -> (0 until childCount).firstNotNullOfOrNull { getChildAt(it).findEditText(hint) }
+        else -> null
+    }
+
+    /** Поворот экрана и прочие смены конфигурации — без пересоздания окна (черновик, форма, проверки не теряются). */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        render()
     }
 
     private fun renderNav() {
@@ -200,12 +235,34 @@ class MainActivity : Activity() {
         TunnelService.start(this)
         if (settings.mode.viaVpn) Usage.add(this, settings.vpn)
         checkActive()
-        ui.postDelayed({ render() }, 900)
+        followStatus()
     }
 
     fun stopVpn() {
         TunnelService.stop(this)
-        ui.postDelayed({ render() }, 600)
+        followStatus()
+    }
+
+    private var followToken = 0
+
+    /**
+     * После «Включить» / «Выключить»: экран — как только служба сменит состояние (Xray на холодную может
+     * подниматься секунды), а не через угаданную задержку. Не дольше 10 с, только пока ждём.
+     */
+    private fun followStatus() {
+        val token = ++followToken
+        val from = Status.read(this).state
+        var left = 25
+        fun tick() {
+            if (token != followToken || isFinishing) return
+            val now = Status.read(this).state
+            if (now != from || --left <= 0) {
+                if (form == null) render()
+                return
+            }
+            ui.postDelayed({ tick() }, 400)
+        }
+        ui.postDelayed({ tick() }, 300)
     }
 
     fun askNotifications() {

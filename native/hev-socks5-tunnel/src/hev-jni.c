@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <string.h>
+#include <time.h>
 #include <netinet/in.h>
 
 #include "hev-main.h"
@@ -74,6 +75,10 @@ static jintArray native_fails (JNIEnv *env, jclass klass);
 static jboolean native_set_auto (JNIEnv *env, jclass klass, jint id, jint idx,
                                  jintArray ids);
 static jint native_auto_current (JNIEnv *env, jclass klass, jint idx);
+static jboolean native_reorder_auto (JNIEnv *env, jclass klass, jint idx,
+                                     jintArray ids);
+static jboolean native_auto_down (JNIEnv *env, jclass klass, jint idx);
+static void ready_cb (int ok);
 
 static JNINativeMethod native_methods[] = {
     { "start", "(Ljava/lang/String;I)Z", (void *)native_start },
@@ -91,6 +96,8 @@ static JNINativeMethod native_methods[] = {
     { "fails", "()[I", (void *)native_fails },
     { "setAuto", "(II[I)Z", (void *)native_set_auto },
     { "autoCurrent", "(I)I", (void *)native_auto_current },
+    { "reorderAuto", "(I[I)Z", (void *)native_reorder_auto },
+    { "autoDown", "(I)Z", (void *)native_auto_down },
 };
 
 static void
@@ -217,8 +224,42 @@ JNI_OnLoad (JavaVM *vm, void *reserved)
     pthread_key_create (&current_jni_env, detach_current_thread);
     pthread_mutex_init (&mutex, NULL);
     sw_exits_set_route_func (route_cb);
+    sw_exits_set_ready_func (ready_cb);
 
     return JNI_VERSION_1_6;
+}
+
+/* shuntway: start ждёт, пока туннель поднимется (или не поднимется), — иначе
+ * служба считала бы включённым туннель, поток которого уже завершился. */
+static pthread_mutex_t ready_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready_cond = PTHREAD_COND_INITIALIZER;
+static int ready_state; /* 0 — ждём, 1 — работает, -1 — не поднялся */
+
+static void
+ready_cb (int ok)
+{
+    pthread_mutex_lock (&ready_mutex);
+    if (ready_state == 0)
+        ready_state = ok ? 1 : -1;
+    pthread_cond_broadcast (&ready_cond);
+    pthread_mutex_unlock (&ready_mutex);
+}
+
+static int
+ready_wait (int seconds)
+{
+    struct timespec ts;
+    int state;
+
+    clock_gettime (CLOCK_REALTIME, &ts);
+    ts.tv_sec += seconds;
+    pthread_mutex_lock (&ready_mutex);
+    while (ready_state == 0)
+        if (pthread_cond_timedwait (&ready_cond, &ready_mutex, &ts) != 0)
+            break;
+    state = ready_state;
+    pthread_mutex_unlock (&ready_mutex);
+    return state;
 }
 
 static void *
@@ -228,6 +269,8 @@ thread_handler (void *data)
 
     hev_socks5_tunnel_main_from_str ((const unsigned char *)tdata->config,
                                      strlen (tdata->config), tdata->fd);
+    /* Завершился, не дойдя до работы, — start узнает об этом. */
+    ready_cb (0);
 
     atomic_store_explicit (&is_running, 0, memory_order_release);
 
@@ -272,6 +315,10 @@ native_start (JNIEnv *env, jclass klass, jstring config, jint fd)
         goto exit;
     }
 
+    pthread_mutex_lock (&ready_mutex);
+    ready_state = 0;
+    pthread_mutex_unlock (&ready_mutex);
+
     atomic_store_explicit (&is_running, 1, memory_order_release);
     res = pthread_create (&work_thread, NULL, thread_handler, tdata);
     if (res != 0) {
@@ -282,6 +329,13 @@ native_start (JNIEnv *env, jclass klass, jstring config, jint fd)
     }
 
     thread_joinable = 1;
+    /* Не дождались за 10 с — считаем работающим (поток жив, остановит stop). */
+    if (ready_wait (10) < 0) {
+        pthread_join (work_thread, NULL);
+        thread_joinable = 0;
+        atomic_store_explicit (&is_running, 0, memory_order_release);
+        goto exit;
+    }
     result = JNI_TRUE;
 exit:
     pthread_mutex_unlock (&mutex);
@@ -472,6 +526,35 @@ native_set_auto (JNIEnv *env, jclass klass, jint id, jint idx, jintArray ids)
         res = sw_exits_set_auto (id, idx, buf, n);
     pthread_mutex_unlock (&mutex);
     return res == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+/* shuntway: новый порядок кандидатов «Авто» — и при работающем туннеле. */
+static jboolean
+native_reorder_auto (JNIEnv *env, jclass klass, jint idx, jintArray ids)
+{
+    int buf[SW_AUTO_CANDS];
+    jint tmp[SW_AUTO_CANDS];
+    jsize n;
+    int i, res;
+
+    n = (*env)->GetArrayLength (env, ids);
+    if (n < 1 || n > SW_AUTO_CANDS)
+        return JNI_FALSE;
+    (*env)->GetIntArrayRegion (env, ids, 0, n, tmp);
+    for (i = 0; i < n; i++)
+        buf[i] = tmp[i];
+
+    pthread_mutex_lock (&mutex);
+    res = sw_exits_reorder_auto (idx, buf, n);
+    pthread_mutex_unlock (&mutex);
+    return res == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+/* shuntway: в группе «Авто» не отвечает ни один сервер. */
+static jboolean
+native_auto_down (JNIEnv *env, jclass klass, jint idx)
+{
+    return sw_exits_auto_down (idx) ? JNI_TRUE : JNI_FALSE;
 }
 
 /* shuntway: текущий кандидат «Авто» (может смениться при сбоях) или -1. */

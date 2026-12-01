@@ -34,7 +34,9 @@ object Links {
             if (line.isEmpty() || line.startsWith("#")) return@forEachIndexed
             try {
                 val p = parseLine(line)
-                val key = "${p.kind?.typeName}|${p.address.lowercase()}|${p.port}|${p.user}|${(p.kind as? ProxyKind.VlessKind)?.v?.id}"
+                val v = (p.kind as? ProxyKind.VlessKind)?.v
+                val extra = if (v != null) "|${v.network}|${v.security}|${v.sni}|${v.path}|${v.host}" else ""
+                val key = "${p.kind?.typeName}|${p.address.lowercase()}|${p.port}|${p.user}|${v?.id}$extra"
                 if (seen.add(key)) out += p
             } catch (e: IllegalArgumentException) {
                 errors += (i + 1) to (e.message ?: "не разобрать")

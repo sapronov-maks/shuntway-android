@@ -9,6 +9,10 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+
+/* shuntway: через сколько простоя отдавать память стека (как SESSION_IDLE_RELEASE_TIME туннеля). */
+#define SW_IDLE_RELEASE_MS 1000
 #include <hev-sys.h>
 #ifndef _WIN32
 #include <netinet/tcp.h>
@@ -51,6 +55,18 @@ hev_socks5_task_io_yielder (HevTaskYieldType type, void *data)
         hev_task_yield (HEV_TASK_WAITIO);
     } else {
         int timeout = self->timeout;
+        /*
+         * shuntway: простой дольше секунды — память стека ниже этого кадра
+         * отдаётся системе (как у сессий туннеля): сотни открытых, но тихих
+         * соединений «напрямую» не держат каждое свои страницы стека.
+         */
+        if (timeout > SW_IDLE_RELEASE_MS) {
+            int remain = hev_task_sleep (SW_IDLE_RELEASE_MS);
+            if (remain > 0 || self->timeout == 0)
+                return self->timeout == 0 ? -1 : 0;
+            hev_task_release_stack (hev_task_self ());
+            timeout -= SW_IDLE_RELEASE_MS;
+        }
         timeout = hev_task_sleep (timeout);
         if (timeout <= 0) {
             LOG_I ("%p io timeout", self);
@@ -270,13 +286,81 @@ hev_socks5_name_resolve_ipv6 (const char *name, struct sockaddr_in6 *saddr)
     return 0;
 }
 
+/*
+ * shuntway: короткий кэш имён. Сервер «напрямую» получает имя сайта в каждой
+ * UDP-датаграмме (QUIC — сотни в секунду), и без кэша на каждую шёл запрос к
+ * системному DNS. Все вызовы — из задач одного потока, блокировки не нужны.
+ */
+#define SW_NAME_CACHE_SIZE 32
+#define SW_NAME_CACHE_TTL 30
+
+typedef struct
+{
+    char name[256];
+    int req_family;
+    int family;
+    struct in6_addr addr;
+    time_t until;
+} SwNameCache;
+
+static SwNameCache sw_name_cache[SW_NAME_CACHE_SIZE];
+static unsigned int sw_name_cache_next;
+
+static time_t
+sw_now (void)
+{
+    struct timespec ts;
+
+    clock_gettime (CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+static int
+sw_name_cache_get (const char *name, struct sockaddr_in6 *saddr, int *family)
+{
+    time_t now = sw_now ();
+    int i;
+
+    for (i = 0; i < SW_NAME_CACHE_SIZE; i++) {
+        SwNameCache *c = &sw_name_cache[i];
+
+        if (c->until > now && c->req_family == *family &&
+            strcmp (c->name, name) == 0) {
+            memcpy (&saddr->sin6_addr, &c->addr, sizeof (c->addr));
+            *family = c->family;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void
+sw_name_cache_put (const char *name, int req_family,
+                   const struct sockaddr_in6 *saddr, int family)
+{
+    SwNameCache *c;
+
+    if (strlen (name) >= sizeof (c->name))
+        return;
+    c = &sw_name_cache[sw_name_cache_next++ % SW_NAME_CACHE_SIZE];
+    strcpy (c->name, name);
+    c->req_family = req_family;
+    c->family = family;
+    memcpy (&c->addr, &saddr->sin6_addr, sizeof (c->addr));
+    c->until = sw_now () + SW_NAME_CACHE_TTL;
+}
+
 static int
 hev_socks5_name_resolve_name (const char *name, struct sockaddr_in6 *saddr,
                               int *family)
 {
     struct addrinfo *result = NULL;
     struct addrinfo hints = { 0 };
+    int req_family = *family;
     int res = 0;
+
+    if (sw_name_cache_get (name, saddr, family) == 0)
+        return 0;
 
     hints.ai_family = *family;
     hints.ai_socktype = SOCK_STREAM;
@@ -306,6 +390,8 @@ hev_socks5_name_resolve_name (const char *name, struct sockaddr_in6 *saddr,
     }
 
     freeaddrinfo (result);
+    if (res == 0)
+        sw_name_cache_put (name, req_family, saddr, *family);
     return res;
 }
 

@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 object Updater {
     private const val REPO = "sapronov-maks/shuntway-android"
     private const val CHECK_EVERY_MS = 24 * 60 * 60 * 1000L
+    private const val MAX_API_BODY = 1024 * 1024
     private val APK = Regex("""^Shuntway-(\d+(?:\.\d+){0,2})-([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)?)\.apk$""", RegexOption.IGNORE_CASE)
 
     data class Release(val code: Long, val name: String, val notes: String, val url: String)
@@ -67,7 +68,11 @@ object Updater {
         c.setRequestProperty("User-Agent", "Shuntway-Android")
         val body = try {
             if (c.responseCode != 200) throw IllegalStateException("GitHub ответил ${c.responseCode}")
-            c.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            c.inputStream.use { inp ->
+                val b = inp.readNBytes(MAX_API_BODY + 1)
+                if (b.size > MAX_API_BODY) throw IllegalStateException("ответ слишком большой")
+                b.toString(Charsets.UTF_8)
+            }
         } finally {
             c.disconnect()
         }
@@ -137,27 +142,33 @@ object Updater {
         if (!installing.compareAndSet(false, true)) return
         status("Скачивание ${r.name}…")
         exec.execute {
+            val apk = File(app.cacheDir, "update.apk")
             try {
-                val apk = File(app.cacheDir, "update.apk")
                 download(r.url, apk) { pct -> main.post { status("Скачивание ${r.name}… $pct%") } }
                 main.post { status("Установка…") }
                 val installer = app.packageManager.packageInstaller
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
                 val id = installer.createSession(params)
-                installer.openSession(id).use { s ->
-                    s.openWrite("base.apk", 0, apk.length()).use { out ->
-                        apk.inputStream().use { it.copyTo(out) }
-                        s.fsync(out)
+                try {
+                    installer.openSession(id).use { s ->
+                        s.openWrite("base.apk", 0, apk.length()).use { out ->
+                            apk.inputStream().use { it.copyTo(out) }
+                            s.fsync(out)
+                        }
+                        val pi = PendingIntent.getBroadcast(app, id, Intent(app, InstallReceiver::class.java),
+                            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                        s.commit(pi.intentSender)
                     }
-                    val pi = PendingIntent.getBroadcast(app, id, Intent(app, InstallReceiver::class.java),
-                        PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-                    s.commit(pi.intentSender)
+                } catch (e: Exception) {
+                    runCatching { installer.abandonSession(id) }
+                    throw e
                 }
                 apk.delete()
                 // Если Android так и не ответил (окно подтверждения закрыли) — через 3 мин можно снова.
                 main.postDelayed({ installing.set(false) }, 3 * 60 * 1000L)
             } catch (e: Exception) {
+                apk.delete()
                 installing.set(false)
                 Journal.add(app, true, "Обновление не установилось: ${e.message ?: e.javaClass.simpleName}")
                 main.post { status("Не удалось: ${e.message ?: e.javaClass.simpleName}") }
@@ -178,7 +189,19 @@ object Updater {
             c.setRequestProperty("User-Agent", "Shuntway-Android")
             try {
                 when (c.responseCode) {
-                    301, 302, 303, 307, 308 -> { u = URL(u, c.getHeaderField("Location")); return@repeat }
+                    301, 302, 303, 307, 308 -> {
+                        val loc = c.getHeaderField("Location")?.trim().orEmpty()
+                        if (loc.isEmpty()) throw IllegalStateException("сервер ответил ${c.responseCode}")
+                        val next = URL(u, loc)
+                        if (u.protocol.equals("https", true) && next.protocol.equals("http", true)) {
+                            throw IllegalStateException("переадресация с https на http запрещена")
+                        }
+                        if (!next.protocol.equals("https", true) && !next.protocol.equals("http", true)) {
+                            throw IllegalStateException("неподдерживаемая переадресация: ${next.protocol}")
+                        }
+                        u = next
+                        return@repeat
+                    }
                     200 -> {
                         val total = c.contentLengthLong
                         var done = 0L

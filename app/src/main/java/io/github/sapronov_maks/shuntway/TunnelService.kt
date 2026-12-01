@@ -25,12 +25,18 @@ import java.net.InetAddress
  * [ACTION_CONTROL] (состояние, экран «Соединения»).
  */
 class TunnelService : VpnService() {
-    private var tun: ParcelFileDescriptor? = null
-    private var plan: Plan? = null
+    // Меняются только в потоке [work]; читает и поток Binder (stateJson).
+    @Volatile private var tun: ParcelFileDescriptor? = null
+    @Volatile private var plan: Plan? = null
     /** Имена выходов по номерам (для «не отвечает»): обновляются и без перезапуска туннеля. */
-    private var labels: List<String> = emptyList()
+    @Volatile private var labels: List<String> = emptyList()
     /** VPN включён (для журнала: «включён» или «настройки обновлены»). */
-    private var active = false
+    @Volatile private var active = false
+
+    override fun onCreate() {
+        super.onCreate()
+        alive.incrementAndGet()
+    }
 
     private val control = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -56,33 +62,39 @@ class TunnelService : VpnService() {
     override fun onBind(intent: Intent?): IBinder? =
         if (intent?.action == ACTION_CONTROL) control else super.onBind(intent)
 
+    /*
+     * Включение, перестройка и выключение — в одном фоновом потоке [work] по очереди: остановка пересылки
+     * и Xray может занять время, а главный поток службы должен отвечать Android сразу.
+     */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
+        if (intent?.action == ACTION_STOP) {
+            work.execute { shutdown(); stopSelf() }
+            return START_NOT_STICKY
+        }
+        // Включение, перечитать настройки или перезапуск системой (после закрытия службы, «Постоянный VPN»).
+        // startForeground — сразу, в главном потоке: Android ждёт его не дольше нескольких секунд.
+        try {
+            startForeground(1, notification(Store.load(this).notifyIcon), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+        } catch (e: Exception) {
+            // Перезапуск из фона Android может не разрешить — без падения, честно «выключено».
+            work.execute {
+                Journal.add(this, true, "Android не дал снова включить VPN после закрытия службы")
                 shutdown()
                 stopSelf()
             }
-            else -> {
-                // Включение, перечитать настройки или перезапуск системой (после закрытия службы, «Постоянный VPN»).
-                try {
-                    startForeground(1, notification(Store.load(this).notifyIcon), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
-                } catch (e: Exception) {
-                    // Перезапуск из фона Android может не разрешить — без падения, честно «выключено».
-                    Journal.add(this, true, "Android не дал снова включить VPN после закрытия службы")
-                    shutdown()
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-                if (intent == null) Journal.add(this, true, "Служба VPN была закрыта Android — включена снова")
-                val err = up()
-                if (err != null) {
-                    Status.write(this, Status.State.ERROR, err)
-                    Journal.add(this, true, err)
-                    shutdownTunnel()
-                    active = false
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
+            return START_NOT_STICKY
+        }
+        val restarted = intent == null
+        work.execute {
+            if (restarted) Journal.add(this, true, "Служба VPN была закрыта Android — включена снова")
+            val err = try { up() } catch (e: Exception) { "Ошибка включения: ${e.message ?: e.javaClass.simpleName}" }
+            if (err != null) {
+                Status.write(this, Status.State.ERROR, err)
+                Journal.add(this, true, err)
+                shutdownTunnel()
+                active = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
         }
         // Android закрыл службу (память, «оптимизация батареи») — пусть поднимет снова с теми же настройками:
@@ -92,16 +104,22 @@ class TunnelService : VpnService() {
 
     override fun onRevoke() {
         // Другой VPN включился или пользователь отключил наш в настройках Android.
-        Journal.add(this, true, "VPN отключён системой (включён другой VPN или отозвано разрешение)")
-        shutdown()
-        stopSelf()
+        work.execute {
+            Journal.add(this, true, "VPN отключён системой (включён другой VPN или отозвано разрешение)")
+            shutdown()
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
-        shutdown()
         super.onDestroy()
-        // В процессе ":vpn" живёт только эта служба: VPN выключен — процесс не держим в памяти (кэшем Android).
-        android.os.Process.killProcess(android.os.Process.myPid())
+        alive.decrementAndGet()
+        work.execute {
+            shutdown()
+            // В процессе ":vpn" живёт только эта служба: VPN выключен — процесс не держим в памяти (кэшем Android).
+            // Если тем временем VPN включили снова (новая служба в этом же процессе) — не трогаем.
+            if (alive.get() == 0) android.os.Process.killProcess(android.os.Process.myPid())
+        }
     }
 
     /**
@@ -111,16 +129,23 @@ class TunnelService : VpnService() {
      */
     private fun up(): String? {
         val settings = Store.load(this)
-        val p = Plan.build(settings, packageManager, packageName)
+        val built = Plan.build(settings, packageManager, packageName)
         val cur = plan
-        if (cur != null && cur.key == p.key && Native.isRunning()) {
+        if (cur != null && cur.key == built.key && Native.isRunning()) {
             // Для пересылки ничего не изменилось (добавлен прокси, имя, проверка) — соединения не трогаем.
-            labels = p.exits.map { it.label }
-            Router.setup(getSystemService(ConnectivityManager::class.java), packageManager,
-                Router.Table(cur.table.byUid, cur.table.fallback, p.table.labels))
-            Status.write(this, Status.State.ON, p.warnings.joinToString("\n"))
+            // «Авто»: новый лучший сервер того же набора — только порядок кандидатов, на ходу.
+            for (a in built.autos) {
+                val old = cur.autos.firstOrNull { it.autoId == a.autoId } ?: continue
+                if (!old.cands.contentEquals(a.cands)) Native.reorderAuto(old.idx, a.cands)
+            }
+            val table = Router.Table(cur.table.byUid, cur.table.fallback, built.table.labels)
+            plan = cur.withAutos(built.autos, table, built.warnings)
+            labels = built.exits.map { it.label }
+            Router.setup(getSystemService(ConnectivityManager::class.java), packageManager, table)
+            Status.write(this, Status.State.ON, built.warnings.joinToString("\n"))
             return null
         }
+        val p = built.withPorts()
 
         // Новый интерфейс — до закрытия старого: Android переключает VPN без разрыва
         // (значок и маршруты не пропадают), рвутся только открытые соединения.
@@ -128,12 +153,17 @@ class TunnelService : VpnService() {
         shutdownTunnel()
         tun = fd
 
-        Core.start(this, p.core)?.let { return it }
+        // Xray не запустился (сервер с настройками, которые Xray не принимает) — VPN всё равно работает: выключает его
+        // только пользователь. Выходы через Xray — в блок (не мимо прокси), причина — под кнопкой и в журнале.
+        val coreErr = Core.start(this, p.core)
+        val warnings = if (coreErr == null) p.warnings else listOf("$coreErr — выходы через Xray не работают") + p.warnings
 
         Native.clearExits()
         p.exits.forEachIndexed { i, e ->
             if (e.type == Native.EXIT_AUTO) return@forEachIndexed
-            if (!Native.setExit(i, e.type, e.address, e.port, e.user, e.pass)) return "Неверный прокси «${e.label}»"
+            val broken = coreErr != null && (e.type and Native.EXIT_LATE) != 0
+            if (!Native.setExit(i, if (broken) Native.EXIT_BLOCK else e.type, e.address, e.port, e.user, e.pass))
+                return "Неверный прокси «${e.label}»"
         }
         for (a in p.autos) if (!Native.setAuto(a.exit, a.idx, a.cands)) return "Не задалось «${p.exits[a.exit].label}»"
         Native.setDirect(p.direct)
@@ -147,12 +177,12 @@ class TunnelService : VpnService() {
         plan = p
         labels = p.exits.map { it.label }
         active = true
-        Status.write(this, Status.State.ON, p.warnings.joinToString("\n"))
+        Status.write(this, Status.State.ON, warnings.joinToString("\n"))
         val what = "«${p.mode.title}»"
         Journal.add(this, false, (if (first) "VPN включён: " else "Настройки VPN обновлены: ") + what +
             if (p.sites.isNotEmpty()) ", правил сайтов: ${p.sites.size}" else "")
-        if (p.core.isNotEmpty()) Journal.add(this, false, "Xray запущен для VLESS: ${p.core.size}")
-        p.warnings.forEach { Journal.add(this, true, it) }
+        if (p.core.isNotEmpty() && coreErr == null) Journal.add(this, false, "Xray запущен для VLESS: ${p.core.size}")
+        warnings.forEach { Journal.add(this, true, it) }
         return null
     }
 
@@ -165,6 +195,8 @@ class TunnelService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addRoute("::", 0)
             .addDnsServer(DNS_IP4)
+            // false — лимитная ли сеть, решает настоящая под VPN (мобильная — лимитная, Wi-Fi — нет);
+            // true сделал бы лимитным и Wi-Fi.
             .setMetered(false)
         // Локальная сеть (роутер, принтер) — мимо VPN: через прокси она всё равно недоступна.
         // 100.64.0.0/10 не исключаем — это подменные адреса DNS (mapdns) внутри туннеля.
@@ -181,16 +213,21 @@ class TunnelService : VpnService() {
             val f = Native.fails()
             // «Не отвечает» — 3 и больше неудачных подключений подряд.
             val bad = JSONArray()
-            labels.forEachIndexed { i, label -> if (i < f.size && f[i] >= 3) bad.put(label) }
+            // Серверы «Авто» — не по одному: C сам уходит с упавшего, о группе говорит autos_down.
+            val cands = p.autos.flatMap { it.cands.toList() }.toSet()
+            labels.forEachIndexed { i, label -> if (i < f.size && f[i] >= 3 && i !in cands) bad.put(label) }
             o.put("failing", bad)
             o.put("xray", Core.running)
-            // «Авто»: какой сервер сейчас (C мог перейти на следующий при сбоях).
+            // «Авто»: какой сервер сейчас (C мог перейти на следующий при сбоях) и группы, где не отвечает ни один.
             val autos = JSONObject()
+            val down = JSONArray()
             p.autos.forEach { a ->
                 val cur = Native.autoCurrent(a.idx)
                 if (cur in p.exits.indices) autos.put(a.autoId, p.exits[cur].proxyId)
+                if (Native.autoDown(a.idx)) down.put(a.autoId)
             }
             o.put("autos", autos)
+            o.put("autos_down", down)
             // «Постоянный VPN» узнаётся только изнутри службы VPN.
             o.put("always_on", isAlwaysOn)
             o.put("lockdown", isLockdownEnabled)
@@ -245,6 +282,10 @@ class TunnelService : VpnService() {
     }
 
     companion object {
+        /** Очередь работы служб VPN (одна на процесс): включения и выключения не перекрываются. */
+        private val work = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "vpn-work") }
+        /** Сколько экземпляров службы сейчас создано (быстрое выкл/вкл — новый до уборки старого). */
+        private val alive = java.util.concurrent.atomic.AtomicInteger()
         const val ACTION_STOP = "io.github.sapronov_maks.shuntway.STOP"
         const val ACTION_CONTROL = "io.github.sapronov_maks.shuntway.CONTROL"
         const val CODE_STATE = Binder.FIRST_CALL_TRANSACTION
@@ -285,6 +326,7 @@ class TunnelService : VpnService() {
               cache-size: 10000
             misc:
               log-level: warn
+              max-session-count: 2048
         """.trimIndent()
 
         /** Включить или перечитать настройки (если уже включён). Разрешение VPN — заранее (окно). */

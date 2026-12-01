@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Drawable
 import android.net.Uri
+import android.util.LruCache
 import org.json.JSONObject
 import java.security.SecureRandom
 
@@ -13,8 +14,17 @@ object Apps {
 
     private var cache: List<App>? = null
     private val labels = HashMap<String, String>()
-    private val icons = HashMap<String, Drawable?>()
+    // Не меньше, чем строк в списке «Все» (300): иначе каждая перерисовка грузила бы иконки заново.
+    private val icons = LruCache<String, Drawable>(320)
 
+    /** Список — заранее, в фоне (при открытии окна): в «Правилах» он уже готов, главный поток не ждёт. */
+    fun warm(ctx: Context) {
+        if (cache != null) return
+        val app = ctx.applicationContext
+        Thread { runCatching { all(app) } }.start()
+    }
+
+    @Synchronized
     fun all(ctx: Context): List<App> {
         cache?.let { return it }
         val pm = ctx.packageManager
@@ -28,6 +38,7 @@ object Apps {
         return list
     }
 
+    @Synchronized
     fun label(ctx: Context, pkg: String): String = labels.getOrPut(pkg) {
         runCatching {
             val pm = ctx.packageManager
@@ -35,8 +46,25 @@ object Apps {
         }.getOrDefault(pkg)
     }
 
-    fun icon(ctx: Context, pkg: String): Drawable? = icons.getOrPut(pkg) {
-        runCatching { ctx.packageManager.getApplicationIcon(pkg) }.getOrNull()
+    fun icon(ctx: Context, pkg: String): Drawable? {
+        icons.get(pkg)?.let { return it }
+        val d = runCatching { ctx.packageManager.getApplicationIcon(pkg) }.getOrNull() ?: return null
+        icons.put(pkg, d)
+        return d
+    }
+
+    private val iconLoader = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** Иконка в [into]: из кэша сразу, иначе — загрузка в фоне (строка уже на экране, иконка появится). */
+    fun iconInto(ctx: Context, pkg: String, into: android.widget.ImageView) {
+        icons.get(pkg)?.let { into.setImageDrawable(it); return }
+        into.tag = pkg
+        val app = ctx.applicationContext
+        iconLoader.execute {
+            val d = icon(app, pkg) ?: return@execute
+            main.post { if (into.tag == pkg) into.setImageDrawable(d) }
+        }
     }
 }
 
@@ -55,6 +83,8 @@ object FirstRun {
 
 /** Копия настроек в файл и из файла (пароли — открытым текстом, пользователь предупреждён). */
 object Backup {
+    private const val MAX_IMPORT = 5 * 1024 * 1024
+
     fun export(a: MainActivity, uri: Uri) {
         runCatching {
             a.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(a.settings.toJson().toString(1).toByteArray()) }
@@ -62,17 +92,28 @@ object Backup {
     }
 
     fun import(a: MainActivity, uri: Uri) {
-        runCatching {
-            val text = a.contentResolver.openInputStream(uri)!!.use { it.readBytes().toString(Charsets.UTF_8) }
-            Settings.fromJson(JSONObject(text))
-        }.onSuccess { s ->
-            a.confirm("Загрузить настройки?", "Прокси: ${s.proxies.size}, правил приложений: ${s.apps.size}, сайтов: ${s.sites.size}. " +
-                "Текущие настройки заменятся.", "Загрузить") {
-                a.save(s)
-                Journal.add(a, false, "Настройки загружены из файла")
-                a.render()
+        // Файл может быть в облаке (читается долго) — не в главном потоке.
+        Thread {
+            val r = runCatching {
+                val text = a.contentResolver.openInputStream(uri)!!.use { inp ->
+                    val b = inp.readNBytes(MAX_IMPORT + 1)
+                    if (b.size > MAX_IMPORT) throw IllegalStateException("файл слишком большой")
+                    b.toString(Charsets.UTF_8)
+                }
+                Settings.fromJson(JSONObject(text))
             }
-        }.onFailure { a.toast("Не читается: ${it.message}") }
+            a.ui.post {
+                if (a.isFinishing) return@post
+                r.onSuccess { s ->
+                    a.confirm("Загрузить настройки?", "Прокси: ${s.proxies.size}, правил приложений: ${s.apps.size}, сайтов: ${s.sites.size}. " +
+                        "Текущие настройки заменятся.", "Загрузить") {
+                        a.save(s)
+                        Journal.add(a, false, "Настройки загружены из файла")
+                        a.render()
+                    }
+                }.onFailure { a.toast("Не читается: ${it.message}") }
+            }
+        }.start()
     }
 }
 
@@ -95,11 +136,19 @@ object Usage {
     private const val DAYS30 = 30L * 24 * 3600 * 1000
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("usage", Context.MODE_PRIVATE)
 
-    private fun load(ctx: Context): List<Pair<String, Long>> =
-        prefs(ctx).getString("marks", "").orEmpty().lines().mapNotNull { l ->
+    private var cachedRaw: String? = null
+    private var cached: List<Pair<String, Long>> = emptyList()
+
+    private fun load(ctx: Context): List<Pair<String, Long>> {
+        val raw = prefs(ctx).getString("marks", "").orEmpty()
+        if (raw == cachedRaw) return cached
+        cached = raw.lines().mapNotNull { l ->
             val i = l.lastIndexOf(' ')
             if (i <= 0) null else l.substring(0, i) to (l.substring(i + 1).toLongOrNull() ?: return@mapNotNull null)
         }
+        cachedRaw = raw
+        return cached
+    }
 
     fun add(ctx: Context, id: String?) {
         if (id.isNullOrEmpty()) return

@@ -40,6 +40,10 @@ typedef enum
     SW_EXIT_AUTO = 4,
 } SwExitType;
 
+/* Флаг к типу в sw_exits_set: выход — локальный вход Xray. Он отвечает на
+ * рукопожатие сразу, поэтому «отвечает ли» — по первым байтам сервера. */
+#define SW_EXIT_LATE 0x100
+
 typedef struct _XaExit SwExit;
 
 struct _XaExit
@@ -47,6 +51,8 @@ struct _XaExit
     SwExitType type;
     /* Для SW_EXIT_AUTO — номер группы «Авто». */
     int auto_idx;
+    /* Вход Xray (SW_EXIT_LATE). */
+    int late;
     /* Адрес, порт, логин, пароль выхода; остальные поля — как в общем конфиге. */
     HevConfigServer srv;
 };
@@ -73,6 +79,13 @@ int sw_exits_set (int id, int type, const char *addr, int port,
  * таблицы, по порядку: лучший первым). */
 int sw_exits_set_auto (int id, int idx, const int *ids, int n);
 
+/* «Авто» на ходу: новый порядок того же набора кандидатов (лучший первым),
+ * текущим становится первый. Другой набор — -1 (нужен новый туннель). */
+int sw_exits_reorder_auto (int idx, const int *ids, int n);
+
+/* 1 — в группе «Авто» не ответил ни один сервер (перебраны все подряд). */
+int sw_exits_auto_down (int idx);
+
 /* Текущий кандидат группы «Авто» (номер строки таблицы) или -1. */
 int sw_exits_auto_current (int idx);
 
@@ -91,6 +104,11 @@ int sw_sites_add (const char *pattern, int exit_id);
 void sw_exits_set_watch (int on);
 
 void sw_exits_set_route_func (SwRouteFunc func);
+
+/* Запуск туннеля: ok=1 — работает, 0 — не поднялся (зовёт поток туннеля). */
+typedef void (*SwReadyFunc) (int ok);
+void sw_exits_set_ready_func (SwReadyFunc func);
+void sw_exits_ready (int ok);
 
 /* Итог подключения к выходу: ok=1 — ответил, 0 — нет. Подряд идущие неудачи
  * (сбрасываются успехом) окно показывает как «прокси не отвечает». */

@@ -66,6 +66,31 @@ sw_session_set_addrs (HevSocks5SessionData *data, int proto,
     }
 }
 
+/*
+ * shuntway: UDP в блок. Без этого сессия кончалась сразу, и каждый следующий
+ * пакет того же потока (QUIC повторяет их по многу раз) заводил новую задачу и
+ * заново спрашивал Android «чьё соединение». Теперь поток глотается одной
+ * сессией, пока не затихнет на время UDP (или туннель не остановят).
+ * TCP — сразу отказ, как раньше: приложение узнаёт об этом тут же.
+ */
+static void
+sw_udp_drop (HevSocks5Session *self, HevSocks5SessionData *data)
+{
+    int released = 0;
+
+    if (data->sw_proto != IPPROTO_UDP)
+        return;
+    data->sw_drop = 1;
+    if (hev_socks5_get_timeout (HEV_SOCKS5 (self)))
+        hev_socks5_set_timeout (HEV_SOCKS5 (self),
+                                hev_config_get_misc_udp_read_write_timeout ());
+    for (;;) {
+        released = hev_socks5_session_idle_wait (self, released);
+        if (released < 0)
+            break;
+    }
+}
+
 void
 hev_socks5_session_run (HevSocks5Session *self)
 {
@@ -87,13 +112,16 @@ hev_socks5_session_run (HevSocks5Session *self)
                            data->sw_host[0] ? data->sw_host : NULL);
     if (!exit) {
         LOG_D ("%p session blocked", self);
+        sw_udp_drop (self, data);
         return;
     }
     /* HTTP-прокси возит только TCP: UDP через него блокируется, не уходит мимо.
      * Так же — SOCKS5 с выключенным UDP. */
     if ((exit->type == SW_EXIT_HTTP || exit->type == SW_EXIT_SOCKS5_TCP) &&
-        data->sw_proto != IPPROTO_TCP)
+        data->sw_proto != IPPROTO_TCP) {
+        sw_udp_drop (self, data);
         return;
+    }
 
     srv = (HevConfigServer *)&exit->srv;
 
@@ -108,10 +136,8 @@ hev_socks5_session_run (HevSocks5Session *self)
     if (exit->type == SW_EXIT_HTTP) {
         HevSocks5ClientTCP *tcp = HEV_SOCKS5_CLIENT_TCP (self);
 
-        /* Как в hev_socks5_client_handshake: с рукопожатия и дальше —
-         * время простоя TCP (после connect стояло время connect). */
-        hev_socks5_set_timeout (HEV_SOCKS5 (self),
-                                hev_config_get_misc_tcp_read_write_timeout ());
+        /* Как в hev_socks5_client_handshake: рукопожатие — со временем
+         * подключения (оно уже стоит после connect), дальше — простой TCP. */
         res = sw_http_connect (HEV_SOCKS5 (self), tcp->addr, srv->user,
                                srv->pass);
         if (res < 0) {
@@ -119,6 +145,10 @@ hev_socks5_session_run (HevSocks5Session *self)
             sw_exits_report (exit, 0);
             return;
         }
+        if (hev_socks5_get_timeout (HEV_SOCKS5 (self)))
+            hev_socks5_set_timeout (
+                HEV_SOCKS5 (self),
+                hev_config_get_misc_tcp_read_write_timeout ());
     } else {
         if (srv->user && srv->pass) {
             hev_socks5_client_set_auth (HEV_SOCKS5_CLIENT (self), srv->user,
@@ -133,10 +163,21 @@ hev_socks5_session_run (HevSocks5Session *self)
             return;
         }
     }
-    sw_exits_report (exit, 1);
+    /* Xray отвечает на рукопожатие сразу, ещё не дозвонившись до сервера:
+     * у таких выходов итог — по ответу сервера (первые байты — отвечает;
+     * приложение отправило данные, а соединение закрылось без ответа — нет).
+     * UDP через них не оценить — без отчёта. */
+    if (!exit->late)
+        sw_exits_report (exit, 1);
+    else if (data->sw_proto == IPPROTO_TCP)
+        data->sw_late = exit;
 
     iface = HEV_OBJECT_GET_IFACE (self, HEV_SOCKS5_SESSION_TYPE);
     iface->splicer (self);
+
+    if (data->sw_late && data->sw_up && !data->sw_up_eof)
+        sw_exits_report (data->sw_late, 0);
+    data->sw_late = NULL;
 }
 
 void

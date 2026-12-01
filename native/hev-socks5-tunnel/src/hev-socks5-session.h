@@ -36,6 +36,14 @@ struct _HevSocks5SessionData
     int sw_proto;
     /* Имя сайта (из подменного DNS) или пусто — соединение по IP. */
     char sw_host[256];
+    /* Выход через Xray, ждущий первого ответа сервера (см. session_run), и
+     * отправило ли приложение что-нибудь. */
+    const struct _XaExit *sw_late;
+    int sw_up;
+    /* Приложение закрыло свою сторону до ответа — итог неясен, без отчёта. */
+    int sw_up_eof;
+    /* UDP в блок: пакеты потока отбрасываются, сессия живёт до тишины. */
+    int sw_drop;
 };
 
 struct _HevSocks5SessionIface

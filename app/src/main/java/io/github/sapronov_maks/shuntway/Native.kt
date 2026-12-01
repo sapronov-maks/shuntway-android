@@ -17,6 +17,8 @@ object Native {
     const val EXIT_SOCKS5_TCP = 3
     /** «Авто» — указатель на группу кандидатов ([setAuto]); при сбоях C сам переходит к следующему. */
     const val EXIT_AUTO = 4
+    /** Флаг к виду: выход — вход Xray (отвечает на рукопожатие сразу; «отвечает ли» — по ответу сервера). */
+    const val EXIT_LATE = 0x100
 
     @JvmStatic external fun start(config: String, tunFd: Int): Boolean
     @JvmStatic external fun stop(): Boolean
@@ -29,6 +31,10 @@ object Native {
     @JvmStatic external fun clearExits()
     /** «Авто»: строка [id] — группа [idx] с кандидатами [ids] (строки таблицы, лучший первым). */
     @JvmStatic external fun setAuto(id: Int, idx: Int, ids: IntArray): Boolean
+    /** «Авто» на ходу (и при работающем туннеле): новый порядок того же набора кандидатов, первый — текущий. */
+    @JvmStatic external fun reorderAuto(idx: Int, ids: IntArray): Boolean
+    /** В группе «Авто» не ответил ни один сервер (C перебрал всех подряд). */
+    @JvmStatic external fun autoDown(idx: Int): Boolean
     /** Текущий кандидат группы «Авто» (строка таблицы) или -1. */
     @JvmStatic external fun autoCurrent(idx: Int): Int
     @JvmStatic external fun setExit(id: Int, type: Int, addr: String?, port: Int, user: String?, pass: String?): Boolean

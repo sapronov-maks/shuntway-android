@@ -29,8 +29,13 @@ class CheckService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val receiver = intent?.getParcelableExtra(EXTRA_RECEIVER, ResultReceiver::class.java)
-        val proxies = intent?.getStringExtra(EXTRA_PROXIES)?.let { s ->
-            runCatching { JSONArray(s).let { a -> (0 until a.length()).mapNotNull { Settings.proxyFrom(a.getJSONObject(it)) } } }.getOrNull()
+        // Список — файлом (полные настройки серверов подписки могут не влезть в Intent), читается и удаляется.
+        val proxies = intent?.getStringExtra(EXTRA_PROXIES)?.let { name ->
+            val f = java.io.File(cacheDir, name)
+            runCatching {
+                if (f.parentFile != cacheDir || !f.name.startsWith("check-")) error("не тот файл")
+                JSONArray(f.readText()).let { a -> (0 until a.length()).mapNotNull { Settings.proxyFrom(a.getJSONObject(it)) } }
+            }.getOrNull().also { f.delete() }
         }
         if (receiver == null || proxies.isNullOrEmpty()) {
             receiver?.send(DONE, Bundle())
@@ -79,9 +84,13 @@ class CheckService : Service() {
 
     private fun finishIfIdle() {
         if (active > 0) return
-        stopSelf()
-        // Процесс только для проверки: выходим целиком — Go и его соединения уходят вместе с ним.
-        android.os.Process.killProcess(android.os.Process.myPid())
+        // Не сразу: следующая пачка (или вторая проверка) может быть уже в пути к этому процессу.
+        main.postDelayed({
+            if (active > 0) return@postDelayed
+            stopSelf()
+            // Процесс только для проверки: выходим целиком — Go и его соединения уходят вместе с ним.
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }, 2000)
     }
 
     companion object {
@@ -90,16 +99,19 @@ class CheckService : Service() {
         private const val RESULT = 1
         private const val DONE = 2
 
-        /** Один сервер (из окна, не из главного потока). */
-        fun check(ctx: Context, p: Proxy): Check {
+        /** Один сервер (из окна, не из главного потока). null — проверить не дали (окно в фоне). */
+        fun check(ctx: Context, p: Proxy): Check? {
             var result: Check? = null
-            checkMany(ctx, listOf(p)) { _, c -> result = c }
+            if (!checkMany(ctx, listOf(p)) { _, c -> result = c }) return null
             return result ?: Checker.failed()
         }
 
-        /** Пачка серверов одним Xray; результат по каждому — в [each] (из другого потока). Ждёт конца. */
-        fun checkMany(ctx: Context, list: List<Proxy>, each: (Proxy, Check) -> Unit) {
-            if (list.isEmpty()) return
+        /**
+         * Пачка серверов одним Xray; результат по каждому — в [each] (из другого потока). Ждёт конца.
+         * false — Android не дал запустить проверку (окно ушло в фон): серверы не проверены, но и не «не отвечают».
+         */
+        fun checkMany(ctx: Context, list: List<Proxy>, each: (Proxy, Check) -> Unit): Boolean {
+            if (list.isEmpty()) return true
             val byId = list.associateBy { it.id }
             val latch = CountDownLatch(1)
             val receiver = object : ResultReceiver(null) {
@@ -112,10 +124,19 @@ class CheckService : Service() {
                 }
             }
             val arr = JSONArray().apply { list.forEach { put(Settings.proxyJson(it)) } }
-            ctx.startService(Intent(ctx, CheckService::class.java)
-                .putExtra(EXTRA_PROXIES, arr.toString())
-                .putExtra(EXTRA_RECEIVER, receiver.forIpc()))
+            val file = java.io.File(ctx.cacheDir, "check-${java.util.UUID.randomUUID()}.json")
+            try {
+                file.writeText(arr.toString())
+                ctx.startService(Intent(ctx, CheckService::class.java)
+                    .putExtra(EXTRA_PROXIES, file.name)
+                    .putExtra(EXTRA_RECEIVER, receiver.forIpc()))
+            } catch (e: Exception) {
+                // Из фона Android службы не запускает (IllegalStateException / BackgroundServiceStartNotAllowed).
+                file.delete()
+                return false
+            }
             latch.await(40L + list.size * 3L, TimeUnit.SECONDS)
+            return true
         }
 
         /**

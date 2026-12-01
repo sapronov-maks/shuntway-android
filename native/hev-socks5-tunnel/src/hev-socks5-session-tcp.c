@@ -26,6 +26,8 @@
 #include "hev-config-const.h"
 #include "hev-socks5-tunnel.h"
 
+#include "sw-exits.h"
+
 #include "hev-socks5-session-tcp.h"
 
 static int
@@ -70,6 +72,14 @@ tcp_splice_f (HevSocks5SessionTCP *self)
             else
                 res = -1;
         } else {
+            /* shuntway: приложение заговорило через выход Xray — ответ сервера
+             * ждём не дольше времени подключения (Xray сам дозванивается до
+             * мёртвого сервера минутами); первые байты вернут обычный срок. */
+            if (!self->data.sw_up && self->data.sw_late &&
+                hev_socks5_get_timeout (HEV_SOCKS5 (self)))
+                hev_socks5_set_timeout (HEV_SOCKS5 (self),
+                                        hev_config_get_misc_connect_timeout ());
+            self->data.sw_up = 1;
             hev_task_mutex_lock (self->mutex);
             while (s > 0) {
                 u16_t n = (s > 0xffff) ? 0xffff : s;
@@ -83,6 +93,10 @@ tcp_splice_f (HevSocks5SessionTCP *self)
             res = 1;
         }
     } else if (res < 0) {
+        /* shuntway: Xray, получив конец запроса, ждёт ответ сервера лишь
+         * секунды — пустой ответ тогда не значит, что сервер мёртв. */
+        if (self->data.sw_late)
+            self->data.sw_up_eof = 1;
         hev_task_io_socket_shutdown (HEV_SOCKS5 (self)->fd, SHUT_WR);
     }
 
@@ -107,6 +121,15 @@ tcp_splice_b (HevSocks5SessionTCP *self)
                 res = -1;
         } else {
             hev_ring_buffer_write_finish (self->buffer, s);
+            /* shuntway: сервер за Xray ответил — выход работает. */
+            if (self->data.sw_late) {
+                sw_exits_report (self->data.sw_late, 1);
+                self->data.sw_late = NULL;
+                if (hev_socks5_get_timeout (HEV_SOCKS5 (self)))
+                    hev_socks5_set_timeout (
+                        HEV_SOCKS5 (self),
+                        hev_config_get_misc_tcp_read_write_timeout ());
+            }
         }
     } else {
         res = 0;

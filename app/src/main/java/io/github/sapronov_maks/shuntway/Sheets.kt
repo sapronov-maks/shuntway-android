@@ -265,7 +265,7 @@ internal fun MainActivity.appChooser(p: Proxy) {
                 toast("${a.label} через ${p.title}")
                 render()
             }) {
-                addView(android.widget.ImageView(context).apply { Apps.icon(this@appChooser, a.pkg)?.let(::setImageDrawable) },
+                addView(android.widget.ImageView(context).apply { Apps.iconInto(this@appChooser, a.pkg, this) },
                     LinearLayout.LayoutParams(dp(36), dp(36)))
                 addView(text(a.label, 15f, bold = true, lines = 1), lp(0, WRAP_CONTENT, 1f))
                 addView(targetPill(settings.appTarget(a.pkg)))
@@ -436,7 +436,7 @@ internal fun MainActivity.pasteSheet() {
 private fun key(k: ProxyKind): String = when (k) {
     is ProxyKind.Http -> "h|${k.server.address.lowercase()}|${k.server.port}|${k.server.user}"
     is ProxyKind.Socks -> "s|${k.server.address.lowercase()}|${k.server.port}|${k.server.user}"
-    is ProxyKind.VlessKind -> "v|${k.v.address.lowercase()}|${k.v.port}|${k.v.id}"
+    is ProxyKind.VlessKind -> "v|${k.v.address.lowercase()}|${k.v.port}|${k.v.id}|${k.v.network}|${k.v.security}|${k.v.sni}|${k.v.path}|${k.v.host}"
     is ProxyKind.XrayRaw -> "x|${k.outbound}"
 }
 
@@ -450,23 +450,15 @@ internal fun MainActivity.siteSheet(rule: SiteRule?, prefill: String = "") {
     val listBox = vbox()
     var dialog: android.app.Dialog? = null
 
+    // Выход — тем же окном выбора, что у приложений: поиск по сотням серверов, группы, «Авто».
     fun fill() {
         listBox.removeAllViews()
         listBox.addView(vbox {
             background = shape(C.BG, 14, C.BORDER)
             clipToOutline = true
-            fun add(v: View) { if (childCount > 0) addView(divider()); addView(v) }
-            add(option("Напрямую", "мимо прокси", false, target == Target.Direct) { target = Target.Direct; fill() })
-            add(option("Блок", "сайт не откроется", false, target == Target.Block) { target = Target.Block; fill() })
-            settings.groups.forEach { g ->
-                if (g.proxies.isEmpty()) return@forEach
-                addView(divider()); addView(groupHead(g.name))
-                g.proxies.forEach { p ->
-                    addView(divider())
-                    addView(option(p.title, proxyNote(p), p.kind is ProxyKind.Http || p.check?.ok == false,
-                        (target as? Target.Via)?.proxyId == p.id) { target = Target.Via(p.id); fill() })
-                }
-            }
+            addView(option(targetLabel(target), "нажмите — выбрать другой выход", false, true) {
+                exitPicker("Куда пускать сайт", target) { t -> target = t; fill() }
+            })
         }, lp())
     }
     fill()
@@ -542,8 +534,9 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
                 err.text = e.message; return null
             }
         } else {
-            val a = addr.text.toString().trim()
-            if (!(Links.isIpv4(a) || Links.isDomain(a) || a.contains(':'))) { err.text = "Неверный адрес"; return null }
+            val a = addr.text.toString().trim().removePrefix("[").removeSuffix("]")
+            val v6 = a.contains(':') && android.net.InetAddresses.isNumericAddress(a)
+            if (!(Links.isIpv4(a) || Links.isDomain(a) || v6)) { err.text = "Неверный адрес"; return null }
             val pt = port.text.toString().toIntOrNull()
             if (pt == null || pt !in 1..65535) { err.text = "Порт — от 1 до 65535"; return null }
             val s = ProxyServer(a, pt, user.text.toString().trim(), pass.text.toString())
@@ -632,7 +625,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
                 val scheme = if (p.kind is ProxyKind.Http) "http" else "socks5"
                 val cred = if (s.user.isNotEmpty()) "${enc(s.user)}:${enc(s.pass)}@" else ""
                 getSystemService(ClipboardManager::class.java).setPrimaryClip(
-                    ClipData.newPlainText("прокси", "$scheme://$cred${s.address}:${s.port}"))
+                    ClipData.newPlainText("прокси", "$scheme://$cred${if (s.address.contains(':')) "[${s.address}]" else s.address}:${s.port}"))
                 toast("Скопировано (с паролем)")
             })
         })

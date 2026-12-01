@@ -38,9 +38,16 @@ object Core {
     fun allocate(proxies: List<Proxy>): List<Inbound> {
         val rnd = SecureRandom()
         fun token() = ByteArray(12).also(rnd::nextBytes).joinToString("") { "%02x".format(it) }
-        return proxies.map { p ->
-            val port = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
-            Inbound(p, port, token(), token())
+        val loopback = java.net.InetAddress.getByName("127.0.0.1")
+        val sockets = mutableListOf<ServerSocket>()
+        return try {
+            proxies.map { p ->
+                val s = ServerSocket(0, 1, loopback)
+                sockets += s
+                Inbound(p, s.localPort, token(), token())
+            }
+        } finally {
+            sockets.forEach { runCatching { it.close() } }
         }
     }
 
@@ -116,7 +123,10 @@ object Core {
                 })
             "tls" -> stream.put("tlsSettings", JSONObject().put("serverName", v.sni).apply {
                 if (v.fingerprint.isNotEmpty()) put("fingerprint", v.fingerprint)
-                if (v.alpn.isNotEmpty()) put("alpn", JSONArray(v.alpn.split(',')))
+                if (v.alpn.isNotEmpty()) {
+                    val alpn = v.alpn.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    if (alpn.isNotEmpty()) put("alpn", JSONArray(alpn))
+                }
                 if (v.ech.isNotEmpty()) put("echConfigList", v.ech)
                 if (v.pcs.isNotEmpty()) put("pinnedPeerCertSha256", v.pcs)
                 if (v.vcn.isNotEmpty()) put("verifyPeerCertByName", v.vcn)

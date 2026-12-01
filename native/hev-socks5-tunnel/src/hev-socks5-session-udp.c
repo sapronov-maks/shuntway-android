@@ -274,6 +274,13 @@ udp_recv_handler (void *arg, struct udp_pcb *pcb, struct pbuf *p,
         return;
     }
 
+    /* shuntway: поток в блоке — пакет в никуда, сессия ждёт тишины. */
+    if (self->data.sw_drop) {
+        pbuf_free (p);
+        hev_task_wakeup (self->data.task);
+        return;
+    }
+
     if (self->frames > UDP_POOL_SIZE) {
         pbuf_free (p);
         return;

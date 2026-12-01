@@ -57,47 +57,70 @@ object Subs {
     fun fetch(s: Subscription): Fetched {
         val url = s.url.trim()
         require(url.startsWith("https://") || url.startsWith("http://")) { "ссылка должна начинаться с https://" }
-        val c = URL(url).openConnection() as HttpURLConnection
-        c.connectTimeout = 30_000
-        c.readTimeout = 30_000
-        c.setRequestProperty("User-Agent", userAgent(s).ifEmpty { "Shuntway" })
+        val ua = userAgent(s).ifEmpty { "Shuntway" }
         val hwid = s.hwid.trim()
-        if (hwid.isNotEmpty()) {
-            c.setRequestProperty("x-hwid", hwid)
-            c.setRequestProperty("x-device-os", "Android")
-            c.setRequestProperty("x-ver-os", Build.VERSION.RELEASE ?: "")
-            c.setRequestProperty("x-device-model", "Shuntway")
-        }
-        try {
-            val code = try { c.responseCode } catch (e: Exception) { throw IllegalStateException("нет связи: ${e.message}") }
-            if (code !in 200..299) throw IllegalStateException("провайдер ответил $code")
-            val headers = c.headerFields.filterKeys { it != null }.mapKeys { it.key.lowercase() }
-                .mapValues { it.value.firstOrNull().orEmpty() }
-            val body = c.inputStream.use { inp ->
-                val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = inp.read(buf)
-                    if (n < 0) break
-                    out.write(buf, 0, n)
-                    if (out.size() > MAX_BODY) throw IllegalStateException("ответ слишком большой")
+        var u = URL(url)
+        repeat(5) {
+            val c = u.openConnection() as HttpURLConnection
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 30_000
+            c.readTimeout = 30_000
+            c.setRequestProperty("User-Agent", ua)
+            if (hwid.isNotEmpty()) {
+                c.setRequestProperty("x-hwid", hwid)
+                c.setRequestProperty("x-device-os", "Android")
+                c.setRequestProperty("x-ver-os", Build.VERSION.RELEASE ?: "")
+                c.setRequestProperty("x-device-model", "Shuntway")
+            }
+            try {
+                val code = try { c.responseCode } catch (e: Exception) { throw IllegalStateException("нет связи: ${e.message}") }
+                when (code) {
+                    301, 302, 303, 307, 308 -> {
+                        val loc = c.getHeaderField("Location")?.trim().orEmpty()
+                        if (loc.isEmpty()) throw IllegalStateException("провайдер ответил $code")
+                        val next = URL(u, loc)
+                        if (u.protocol.equals("https", true) && next.protocol.equals("http", true)) {
+                            throw IllegalStateException("провайдер перенаправил на http://")
+                        }
+                        if (!next.protocol.equals("https", true) && !next.protocol.equals("http", true)) {
+                            throw IllegalStateException("неподдерживаемая переадресация: ${next.protocol}")
+                        }
+                        u = next
+                        return@repeat
+                    }
+                    in 200..299 -> {
+                        val headers = c.headerFields.filterKeys { it != null }.mapKeys { it.key.lowercase() }
+                            .mapValues { it.value.firstOrNull().orEmpty() }
+                        val body = c.inputStream.use { inp ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                if (out.size() > MAX_BODY) throw IllegalStateException("ответ слишком большой")
+                            }
+                            out.toString(Charsets.UTF_8.name())
+                        }
+                        val got = parse(body, headers)
+                        if (got.sections.all { it.servers.isEmpty() }) {
+                            fun h(n: String) = headers[n] == "true"
+                            throw IllegalStateException(when {
+                                h("x-hwid-limit") || h("x-hwid-max-devices-reached") ->
+                                    "провайдер не дал серверов: исчерпан лимит устройств (освободите место в боте провайдера или впишите уже занятый ID устройства)"
+                                h("x-hwid-not-supported") || hwid.isEmpty() -> "провайдер не дал серверов: нужен ID устройства"
+                                else -> "провайдер не дал ни одного сервера"
+                            })
+                        }
+                        return got
+                    }
+                    else -> throw IllegalStateException("провайдер ответил $code")
                 }
-                out.toString(Charsets.UTF_8.name())
+            } finally {
+                c.disconnect()
             }
-            val got = parse(body, headers)
-            if (got.sections.all { it.servers.isEmpty() }) {
-                fun h(n: String) = headers[n] == "true"
-                throw IllegalStateException(when {
-                    h("x-hwid-limit") || h("x-hwid-max-devices-reached") ->
-                        "провайдер не дал серверов: исчерпан лимит устройств (освободите место в боте провайдера или впишите уже занятый ID устройства)"
-                    h("x-hwid-not-supported") || hwid.isEmpty() -> "провайдер не дал серверов: нужен ID устройства"
-                    else -> "провайдер не дал ни одного сервера"
-                })
-            }
-            return got
-        } finally {
-            c.disconnect()
         }
+        throw IllegalStateException("слишком много переадресаций")
     }
 
     /** Разбор ответа: заголовки (имена — в нижнем регистре) и тело. */

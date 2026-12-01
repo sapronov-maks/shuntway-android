@@ -62,6 +62,8 @@ typedef struct
 {
     int n;
     volatile int cur;
+    /* Переходов подряд без единого ответа: >= n — не отвечает ни один. */
+    volatile int down;
     int cands[SW_AUTO_CANDS];
 } SwAuto;
 
@@ -74,6 +76,7 @@ static int single = -1;
 static int direct_wanted;
 static volatile int watch;
 static SwRouteFunc route_func;
+static SwReadyFunc ready_func;
 
 /* fds[0] — сторона задач (неблокирующая), fds[1] — сторона потока. */
 static int route_fds[2] = { -1, -1 };
@@ -130,6 +133,42 @@ sw_exits_set_auto (int id, int idx, const int *ids, int n)
 }
 
 int
+sw_exits_reorder_auto (int idx, const int *ids, int n)
+{
+    SwAuto *a;
+    int i, j;
+
+    if (idx < 0 || idx >= SW_MAX_AUTO)
+        return -1;
+    a = &autos[idx];
+    if (a->n < 1 || n != a->n)
+        return -1;
+    /* Только тот же набор серверов: в порядке ли, проверяется по каждому. */
+    for (i = 0; i < n; i++) {
+        for (j = 0; j < n && a->cands[j] != ids[i]; j++)
+            ;
+        if (j == n)
+            return -1;
+    }
+    /* Сессии читают cands и cur без блокировки: любой промежуточный вид —
+     * всё равно сервер этой группы. */
+    for (i = 0; i < n; i++)
+        a->cands[i] = ids[i];
+    a->cur = 0;
+    a->down = 0;
+    fails[ids[0]] = 0;
+    return 0;
+}
+
+int
+sw_exits_auto_down (int idx)
+{
+    if (idx < 0 || idx >= SW_MAX_AUTO || autos[idx].n < 1)
+        return 0;
+    return autos[idx].down >= autos[idx].n;
+}
+
+int
 sw_exits_auto_current (int idx)
 {
     if (idx < 0 || idx >= SW_MAX_AUTO || autos[idx].n < 1)
@@ -142,7 +181,9 @@ sw_exits_set (int id, int type, const char *addr, int port, const char *user,
               const char *pass)
 {
     SwExit *e;
+    int late = (type & SW_EXIT_LATE) != 0;
 
+    type &= ~SW_EXIT_LATE;
     if (id < 0 || id >= SW_EXIT_DIRECT_ID)
         return -1;
     if (type != SW_EXIT_SOCKS5 && type != SW_EXIT_SOCKS5_TCP &&
@@ -159,6 +200,7 @@ sw_exits_set (int id, int type, const char *addr, int port, const char *user,
         return -1;
     strncpy (e->srv.addr, addr, sizeof (e->srv.addr) - 1);
     e->srv.port = port;
+    e->late = late;
 
     /* Логин без пароля (или наоборот) не бывает — тогда без авторизации. */
     if (user && user[0] && pass) {
@@ -202,6 +244,8 @@ sw_exits_set_direct (int port, const char *user, const char *pass)
     e->srv.port = port;
     e->srv.user = strdup (user);
     e->srv.pass = strdup (pass);
+    if (!e->srv.user || !e->srv.pass)
+        exit_free (e); /* без адреса — «напрямую» в блок, но не падение */
 }
 
 void
@@ -239,7 +283,7 @@ parse_net (const char *p, SwSite *s)
     if (slash) {
         char *end;
         long b = strtol (slash + 1, &end, 10);
-        if (*end || b < 0 || b > max)
+        if (!slash[1] || *end || b < 0 || b > max)
             return -1;
         s->bits = b;
     }
@@ -323,19 +367,24 @@ static int
 site_route (const struct sockaddr *dst, const char *host)
 {
     size_t hlen = host ? strlen (host) : 0;
+    const SwSite *best = NULL;
     int i;
 
+    /* Как на ПК: из подходящих — самый длинный домен (самая узкая подсеть),
+     * а не первый по списку: «mail.example.org» главнее «example.org». */
     for (i = 0; i < n_sites; i++) {
         const SwSite *s = &sites[i];
 
         if (s->domain) {
-            if (host && domain_match (s, host, hlen))
-                return s->exit_id;
-        } else if (!host && net_match (s, dst)) {
-            return s->exit_id;
+            if (host && domain_match (s, host, hlen) &&
+                (!best || s->dlen > best->dlen))
+                best = s;
+        } else if (!host && net_match (s, dst) &&
+                   (!best || s->bits > best->bits)) {
+            best = s;
         }
     }
-    return -2;
+    return best ? best->exit_id : -2;
 }
 
 static ssize_t
@@ -412,6 +461,19 @@ sw_exits_set_route_func (SwRouteFunc func)
     pthread_once (&route_once, route_init);
 }
 
+void
+sw_exits_set_ready_func (SwReadyFunc func)
+{
+    ready_func = func;
+}
+
+void
+sw_exits_ready (int ok)
+{
+    if (ready_func)
+        ready_func (ok);
+}
+
 /* Из задачи сессии: спросить поток и ждать ответа, не блокируя туннель. */
 static int
 route_ask (int proto, const struct sockaddr *src, const struct sockaddr *dst,
@@ -433,7 +495,9 @@ route_ask (int proto, const struct sockaddr *src, const struct sockaddr *dst,
 
     /* По одному запросу: ответ на сокете — ровно этой задаче. */
     hev_task_mutex_lock (&route_mutex);
-    if (hev_task_add_fd (task, fd, POLLIN | POLLOUT) < 0) {
+    /* Только POLLIN: сокет пуст и пишется сразу (запрос — 8 байт, по одному),
+     * а POLLOUT будил бы задачу зря на каждом вопросе. */
+    if (hev_task_add_fd (task, fd, POLLIN) < 0) {
         hev_task_mutex_unlock (&route_mutex);
         return -1;
     }
@@ -447,7 +511,7 @@ route_ask (int proto, const struct sockaddr *src, const struct sockaddr *dst,
         if (s > 0)
             done += s;
         else if (s < 0 && errno == EAGAIN)
-            hev_task_yield (HEV_TASK_WAITIO);
+            hev_task_sleep (1); /* не бывает: сокет пуст; без POLLOUT — короткий сон */
         else if (!(s < 0 && errno == EINTR))
             goto broken;
     }
@@ -481,10 +545,15 @@ sw_exits_report (const SwExit *exit, int ok)
 
     if (id < 0 || id >= SW_MAX_EXITS)
         return;
-    if (ok)
+    if (ok) {
+        int i;
         fails[id] = 0;
-    else if (fails[id] < 1000000)
+        for (i = 0; i < SW_MAX_AUTO; i++)
+            if (autos[i].n > 0 && autos[i].cands[autos[i].cur] == id)
+                autos[i].down = 0;
+    } else if (fails[id] < 1000000) {
         fails[id]++;
+    }
 
     /* «Авто»: текущий кандидат перестал отвечать — дальше по списку (по кругу).
      * Следующий начинает с чистого счёта, чтобы не перескочить сразу. */
@@ -492,6 +561,8 @@ sw_exits_report (const SwExit *exit, int ok)
         int i;
         for (i = 0; i < SW_MAX_AUTO; i++) {
             SwAuto *a = &autos[i];
+            if (a->n > 0 && a->cands[a->cur] == id && a->down < 1000000)
+                a->down++;
             if (a->n > 1 && a->cands[a->cur] == id) {
                 a->cur = (a->cur + 1) % a->n;
                 fails[a->cands[a->cur]] = 0;

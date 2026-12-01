@@ -20,6 +20,7 @@ class Plan private constructor(
     val disallowed: List<String>,
     val exits: List<Exit>,
     val sites: List<Pair<String, Int>>,
+    /** Входы Xray — после [withPorts]; до того пусто. */
     val core: List<Core.Inbound>,
     val direct: Boolean,
     val table: Router.Table,
@@ -29,7 +30,30 @@ class Plan private constructor(
     val warnings: List<String>,
     /** Всё, от чего зависит пересылка (без имён прокси и портов Xray): совпал — перезапускать VPN незачем. */
     val key: String,
+    private val coreProxies: List<Proxy>,
+    private val coreIds: List<Int>,
 ) {
+    /**
+     * Свободные порты для входов Xray и их адреса в таблице выходов. Отдельно от [build]: если ключ не изменился,
+     * туннель не трогается и порты не нужны.
+     */
+    fun withPorts(): Plan {
+        if (coreProxies.isEmpty()) return this
+        val inbounds = Core.allocate(coreProxies)
+        val ex = exits.toMutableList()
+        inbounds.forEachIndexed { i, b ->
+            val id = coreIds[i]
+            ex[id] = Exit(ex[id].type, "127.0.0.1", b.port, b.user, b.pass, ex[id].label, ex[id].proxyId)
+        }
+        return Plan(mode, allowed, disallowed, ex, sites, inbounds, direct, table, single, autos, warnings, key,
+            coreProxies, coreIds)
+    }
+
+    /** Тот же туннель, новый порядок кандидатов «Авто» и имена (ключ совпал). */
+    fun withAutos(newAutos: List<Auto>, newTable: Router.Table, newWarnings: List<String>): Plan =
+        Plan(mode, allowed, disallowed, exits, sites, core, direct, newTable, single, newAutos, newWarnings, key,
+            coreProxies, coreIds)
+
     /** Строка таблицы выходов для C. proxyId — какой прокси (для «Авто» — id выхода «Авто»). */
     class Exit(val type: Int, val address: String, val port: Int, val user: String, val pass: String, val label: String,
                val proxyId: String = "")
@@ -42,7 +66,9 @@ class Plan private constructor(
         const val DIRECT = 63
         private const val MAX = 63
 
-        private fun socksType(p: Proxy) = if (p.noUdp) Native.EXIT_SOCKS5_TCP else Native.EXIT_SOCKS5
+        /** SOCKS5 с UDP или без; вход Xray — с флагом [Native.EXIT_LATE]. */
+        private fun socksType(p: Proxy) = (if (p.noUdp) Native.EXIT_SOCKS5_TCP else Native.EXIT_SOCKS5) or
+            (if (p.kind.core) Native.EXIT_LATE else 0)
 
         /**
          * План всегда есть: включённый VPN работает, пока его не выключит пользователь. Не выбран выход
@@ -76,12 +102,20 @@ class Plan private constructor(
             /**
              * «Авто — лучший из группы»: кандидаты (до 16, лучший первым) — обычные строки таблицы, сверху —
              * строка-указатель. Переход на следующего при сбоях делает C, без проверок в фоне.
+             * Строки кандидатов — в порядке группы, а не по качеству: новый лучший сервер того же набора
+             * не меняет таблицу — служба меняет только порядок на ходу, туннель не пересобирается.
              */
             fun autoOf(g: Group): Int = ids.getOrPut(g.autoId) {
                 if (autos.size >= 8) return BLOCK.also { warnings += "Слишком много «Авто» (больше 8)" }
-                val cands = g.autoCandidates().take(16).map(::exitOf).filter { it != BLOCK }.distinct()
+                val chosen = g.autoCandidates().take(16)
+                if (chosen.isEmpty()) return BLOCK.also { warnings += "«Авто — ${g.name}»: в группе нет серверов" }
+                // Места в таблице — на новых кандидатов и строку «Авто» разом, иначе не добавлять никого.
+                val fresh = chosen.count { it.id !in ids }
+                if (exits.size + fresh + 1 > MAX) return BLOCK.also { warnings += "Слишком много разных выходов (больше $MAX)" }
+                val chosenIds = chosen.map { it.id }.toSet()
+                g.proxies.filter { it.id in chosenIds }.forEach { exitOf(it) }
+                val cands = chosen.mapNotNull { ids[it.id] }.filter { it != BLOCK }.distinct()
                 if (cands.isEmpty()) return BLOCK.also { warnings += "«Авто — ${g.name}»: в группе нет серверов" }
-                if (exits.size >= MAX) return BLOCK.also { warnings += "Слишком много разных выходов (больше $MAX)" }
                 exits += Exit(Native.EXIT_AUTO, "", autos.size, "", "", "Авто — ${g.name}", g.autoId)
                 autos += Auto(exits.size - 1, autos.size, cands.toIntArray(), g.autoId)
                 exits.size - 1
@@ -158,22 +192,17 @@ class Plan private constructor(
                     .append(e.user).append(',').append(e.pass).append(';') }
                 append('|')
                 coreProxies.forEach { append(Settings.kindJson(it.kind)).append(';') }
-                autos.forEach { a -> append("auto").append(a.exit).append(':').append(a.cands.joinToString(",")).append(';') }
+                // Набор кандидатов, без порядка: порядок служба меняет на ходу (Native.reorderAuto).
+                autos.forEach { a -> append("auto").append(a.exit).append(':').append(a.cands.sorted().joinToString(",")).append(';') }
                 append('|').append(siteRules).append('|').append(uids.toSortedMap()).append('|')
                 append(fallback).append('|').append(single).append('|').append(direct)
             }
 
-            // Свободные порты для входов Xray и их адреса в таблице выходов.
-            val inbounds = Core.allocate(coreProxies)
-            inbounds.forEachIndexed { i, b ->
-                val id = coreIds[i]
-                exits[id] = Exit(exits[id].type, "127.0.0.1", b.port, b.user, b.pass, exits[id].label, exits[id].proxyId)
-            }
-
             val labels = exits.mapIndexed { i, e -> i to e.label }.toMap()
             return Plan(
-                s.mode, allowed.distinct(), disallowed.distinct(), exits, siteRules, inbounds, direct,
+                s.mode, allowed.distinct(), disallowed.distinct(), exits, siteRules, emptyList(), direct,
                 Router.Table(uids, fallback, labels), single, autos, warnings.distinct(), key,
+                coreProxies.toList(), coreIds.toList(),
             )
         }
     }

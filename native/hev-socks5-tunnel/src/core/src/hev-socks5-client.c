@@ -408,7 +408,9 @@ hev_socks5_client_handshake (HevSocks5Client *self, int pipeline)
     int timeout;
     int res;
 
-    timeout = hev_socks5_get_tcp_timeout ();
+    /* shuntway: рукопожатие — со временем подключения, а не простоя TCP:
+     * прокси, принявший TCP и замолчавший, не держит сессию 5 минут. */
+    timeout = hev_socks5_get_connect_timeout ();
     hev_socks5_set_timeout (HEV_SOCKS5 (self), timeout);
 
     if (pipeline)
@@ -420,11 +422,14 @@ hev_socks5_client_handshake (HevSocks5Client *self, int pipeline)
     case HEV_SOCKS5_TYPE_UDP_IN_TCP:
     case HEV_SOCKS5_TYPE_UDP_IN_UDP:
         timeout = hev_socks5_get_udp_timeout ();
-        hev_socks5_set_timeout (HEV_SOCKS5 (self), timeout);
         break;
     default:
+        timeout = hev_socks5_get_tcp_timeout ();
         break;
     }
+    /* Время 0 — сессию уже остановили: не возвращать ей жизнь. */
+    if (hev_socks5_get_timeout (HEV_SOCKS5 (self)))
+        hev_socks5_set_timeout (HEV_SOCKS5 (self), timeout);
 
     return res;
 }
