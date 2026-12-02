@@ -127,6 +127,8 @@ hev_socks5_session_run (HevSocks5Session *self)
     srv = (HevConfigServer *)&exit->srv;
     key = sw_exits_key ((struct sockaddr *)&data->sw_dst,
                         data->sw_host[0] ? data->sw_host : NULL);
+    data->sw_exit = exit;
+    data->sw_key = key;
 
     res = hev_socks5_client_connect (HEV_SOCKS5_CLIENT (self), srv->addr,
                                      srv->port);
@@ -178,9 +180,37 @@ hev_socks5_session_run (HevSocks5Session *self)
     iface = HEV_OBJECT_GET_IFACE (self, HEV_SOCKS5_SESSION_TYPE);
     iface->splicer (self);
 
-    if (data->sw_late && data->sw_up && !data->sw_up_eof)
+    if (data->sw_late && data->sw_up && !data->sw_up_eof && !data->sw_slow)
         sw_exits_report (data->sw_late, 0, key);
     data->sw_late = NULL;
+}
+
+/*
+ * shuntway: через Xray приложение отправило запрос, а ответа нет дольше срока
+ * подключения (10 с). Раньше соединение тут же рвалось — и медленный, но живой
+ * ответ (долгий опрос, тяжёлый запрос) не доходил. Теперь неудача засчитывается
+ * сразу (по ней «Авто» заметит мёртвый сервер так же быстро), а соединение ждёт
+ * до потолка SW_LATE_CEIL_MS от начала ожидания.
+ */
+int
+sw_session_late_slow (HevSocks5Session *self)
+{
+    HevSocks5SessionData *data;
+    int wait;
+
+    data = (HevSocks5SessionData *)hev_socks5_session_get_node (self);
+    if (!data->sw_late || !data->sw_up || data->sw_up_eof || data->sw_slow)
+        return 0;
+    /* Срок 0 — сессию закрывают (terminate): не продлевать. */
+    if (!hev_socks5_get_timeout (HEV_SOCKS5 (self)))
+        return 0;
+    wait = SW_LATE_CEIL_MS - hev_config_get_misc_connect_timeout ();
+    if (wait <= 0)
+        return 0;
+    data->sw_slow = 1;
+    sw_exits_report (data->sw_late, 0, data->sw_key);
+    hev_socks5_set_timeout (HEV_SOCKS5 (self), wait);
+    return 1;
 }
 
 void
@@ -232,6 +262,8 @@ hev_socks5_session_idle_wait (HevSocks5Session *self, int released)
 
     remain = hev_task_sleep (timeout);
     if (remain <= 0) {
+        if (sw_session_late_slow (self))
+            goto woken;
         LOG_I ("%p io timeout", self);
         return -1;
     }

@@ -19,13 +19,12 @@ object Native {
     const val EXIT_AUTO = 4
     /** Флаг к виду: выход — вход Xray (отвечает на рукопожатие сразу; «отвечает ли» — по ответу сервера). */
     const val EXIT_LATE = 0x100
+    /** setSingle: всё без правила сайта — в блок (C: SW_SINGLE_BLOCK). */
+    const val SINGLE_BLOCK = -3
 
     @JvmStatic external fun start(config: String, tunFd: Int): Boolean
     @JvmStatic external fun stop(): Boolean
     @JvmStatic external fun isRunning(): Boolean
-
-    /** tx пакеты, tx байты, rx пакеты, rx байты. */
-    @JvmStatic external fun stats(): LongArray
 
     /** Таблица выходов и правила — только при остановленном туннеле. */
     @JvmStatic external fun clearExits()
@@ -57,6 +56,8 @@ object Native {
     @JvmStatic external fun setEco(on: Boolean)
     /** Итог контрольной проверки сервера [id] группы [idx]: dead — дальше по списку, иначе сайты «прощены». */
     @JvmStatic external fun autoVerdict(idx: Int, id: Int, dead: Boolean)
+    /** Закрыть соединения: через выход [id] (у «Авто» — сервер) или все (-1, сменилась сеть). */
+    @JvmStatic external fun drop(id: Int)
 
     /** Из C (поток «sw-event»): у «Авто» группы [idx] три неудачи подряд на сервере [id] — проверить его. */
     @JvmStatic

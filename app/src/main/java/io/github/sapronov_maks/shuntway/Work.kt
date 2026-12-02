@@ -43,7 +43,16 @@ object Work {
         var out = s
         res.forEach { (id, c) -> out = out.withCheck(id, c) }
         val ids = groups.map { it.id }.toSet()
-        return out.copy(groups = out.groups.map { if (it.id in ids && it.auto) it.afterCheck(now) else it })
+        // Итогов по группе нет (проверку не дали запустить, `:check` закрыт) — решение «Авто» не трогать: иначе
+        // служба вернула бы «Авто» на первого кандидата, даже если ушла с него как с мёртвого (критика 02.12, №6).
+        // Срок сдвигается — повтор в следующий раз, а не каждую минуту.
+        return out.copy(groups = out.groups.map { g ->
+            when {
+                g.id !in ids || !g.auto -> g
+                g.proxies.none { it.id in res } -> g.copy(autoChecked = now)
+                else -> g.afterCheck(now)
+            }
+        })
     }
 
     /** Итог работы по сроку: новые настройки (если что-то изменилось) и серверы, о которых спросить (В17). */

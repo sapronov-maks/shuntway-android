@@ -62,7 +62,6 @@ static jboolean native_start (JNIEnv *env, jclass klass, jstring config,
                               jint fd);
 static jboolean native_stop (JNIEnv *env, jclass klass);
 static jboolean native_is_running (JNIEnv *env, jclass klass);
-static jlongArray native_get_stats (JNIEnv *env, jclass klass);
 static void native_clear_exits (JNIEnv *env, jclass klass);
 static jboolean native_set_exit (JNIEnv *env, jclass klass, jint id, jint type,
                                  jstring addr, jint port, jstring user,
@@ -84,13 +83,13 @@ static void native_auto_failover (JNIEnv *env, jclass klass, jint idx,
 static void native_set_eco (JNIEnv *env, jclass klass, jboolean on);
 static void native_auto_verdict (JNIEnv *env, jclass klass, jint idx, jint id,
                                  jboolean dead);
+static void native_drop (JNIEnv *env, jclass klass, jint id);
 static void ready_cb (int ok);
 
 static JNINativeMethod native_methods[] = {
     { "start", "(Ljava/lang/String;I)Z", (void *)native_start },
     { "stop", "()Z", (void *)native_stop },
     { "isRunning", "()Z", (void *)native_is_running },
-    { "stats", "()[J", (void *)native_get_stats },
     { "clearExits", "()V", (void *)native_clear_exits },
     { "setExit",
       "(IILjava/lang/String;ILjava/lang/String;Ljava/lang/String;)Z",
@@ -107,6 +106,7 @@ static JNINativeMethod native_methods[] = {
     { "autoFailover", "(IZ)V", (void *)native_auto_failover },
     { "autoVerdict", "(IIZ)V", (void *)native_auto_verdict },
     { "setEco", "(Z)V", (void *)native_set_eco },
+    { "drop", "(I)V", (void *)native_drop },
 };
 
 static void
@@ -395,26 +395,6 @@ native_is_running (JNIEnv *env, jclass klass)
                                                                       JNI_FALSE;
 }
 
-static jlongArray
-native_get_stats (JNIEnv *env, jclass klass)
-{
-    size_t tx_packets, rx_packets, tx_bytes, rx_bytes;
-    jlongArray res;
-    jlong array[4];
-
-    hev_socks5_tunnel_stats (&tx_packets, &tx_bytes, &rx_packets, &rx_bytes);
-    array[0] = tx_packets;
-    array[1] = tx_bytes;
-    array[2] = rx_packets;
-    array[3] = rx_bytes;
-
-    res = (*env)->NewLongArray (env, 4);
-    if (res)
-        (*env)->SetLongArrayRegion (env, res, 0, 4, array);
-
-    return res;
-}
-
 /* Таблицу выходов меняем только при остановленном туннеле (Kotlin так и делает). */
 static int
 tunnel_stopped (void)
@@ -609,6 +589,13 @@ native_auto_verdict (JNIEnv *env, jclass klass, jint idx, jint id,
                      jboolean dead)
 {
     sw_exits_auto_verdict (idx, id, dead == JNI_TRUE);
+}
+
+/* shuntway: закрыть соединения — через выход id или все (-1, смена сети). */
+static void
+native_drop (JNIEnv *env, jclass klass, jint id)
+{
+    sw_tunnel_drop (id);
 }
 
 #endif /* ANDROID */

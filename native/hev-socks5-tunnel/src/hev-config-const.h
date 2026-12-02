@@ -20,6 +20,8 @@
 #define TUN_READ_BATCH 64
 #define COMPACT_PBUF_SIZE 2048
 #define TASK_STACK_SIZE 20480
-#define SESSION_IDLE_RELEASE_TIME 1000
+/* shuntway: 5 с, не 1 — пробуждение ради освобождения памяти сливается с
+ * обычной работой (критика 02.12, B6). */
+#define SESSION_IDLE_RELEASE_TIME 5000
 
 #endif /* __HEV_CONFIG_CONST_H__ */

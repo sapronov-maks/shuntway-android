@@ -51,6 +51,12 @@ The interface is in Russian.
   while the VPN is on if the connection log is turned on in Settings.
 - **Updates**: once a day, when you open the app, it looks for a new release on GitHub (can be turned off;
   **Check** in Settings always works). It installs only when you tap **Update**; settings and proxies are kept.
+- **Quick settings tile**: turn the VPN on and off without opening the app (add it with the pencil in the
+  quick settings panel).
+- **Network change** (Wi-Fi ↔ mobile): open connections are closed at once and apps reconnect; quiet connections
+  (push, messengers) are kept for 30 minutes. A slow answer through Xray is awaited for up to a minute.
+- **Blocked UDP** (HTTP proxy, Block UDP, Block): the app gets "unreachable" at once, so a browser moves from QUIC to
+  TCP without waiting. Site rules apply to UDP (QUIC) too.
 - **Notification icon**: off by default (Android shows its VPN key anyway); can be turned on in Settings.
 - **Battery saver** (Settings, with confirmation): turns off everything the app does by itself — scheduled
   subscription updates and the check after them, "Check while asleep", the "VPN turned off" notification, the

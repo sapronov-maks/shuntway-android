@@ -88,6 +88,8 @@ class MainActivity : Activity() {
     private var imeShown = false
     /** Пропавшие серверы, о которых уже спросили за этот запуск окна, и открыт ли вопрос (В17). */
     internal val goneAsked = HashSet<String>()
+    /** Когда прокси проверяли в этом запуске окна (мс): «Включить» свежее не перепроверяет. */
+    internal val checkedAt = HashMap<String, Long>()
     internal var goneOpen = false
     /** Срок подписок и «Авто», пока окно открыто (закрыто — служба VPN). */
     private val dueTick = Runnable { runDue() }
@@ -172,6 +174,11 @@ class MainActivity : Activity() {
         Apps.warm(this)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         paused = false
@@ -183,6 +190,10 @@ class MainActivity : Activity() {
         }
         checkDown()
         render()
+        if (intent?.action == ACTION_TURN_ON) {
+            intent = Intent(this, MainActivity::class.java)
+            if (!vpnOn()) startVpn()
+        }
         // Раз в сутки, только пока окно открыто: нашлась новая версия — показать.
         if (settings.updateCheck) Updater.maybeCheck(this) { if (form == null) render() }
         // Включённый прокси не бывает «не проверен».
@@ -383,7 +394,8 @@ class MainActivity : Activity() {
     /** Поворот экрана и прочие смены конфигурации — без пересоздания окна (черновик, форма, проверки не теряются). */
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        render()
+        // Открытая форма не пересобирается — введённое не теряется; строки и так растягиваются под новую ширину.
+        if (form == null) render()
     }
 
     private fun renderNav() {
@@ -419,15 +431,24 @@ class MainActivity : Activity() {
         // Экономия батареи была включена, а одну из её настроек включили (где угодно) — она выключилась: сказать,
         // остальное остаётся экономным, возвращать прежнее уже нечего.
         var s = s
+        // Экономия батареи или сроки работы в фоне поменялись — служба должна узнать, даже если для пересылки
+        // ничего не изменилось (критика 02.12, №2: «Искать новую версию», расписание подписки).
+        val mustTell = settings.ecoOn != s.ecoOn || Work.nextDue(settings) != Work.nextDue(s)
         if (settings.ecoOn && !s.ecoOn && s.ecoBack != null) {
             s = s.copy(ecoBack = null)
             toast("Экономия батареи выключена: вы включили ${s.ecoBreak()}")
         }
         settings = s
+        // Выбранный, но не применённый выход удалили (прокси, группу, подписку) — черновик снять, а не показывать
+        // «→ нет выхода».
+        draftVpn?.let { id -> if (s.proxy(id) == null && s.autoGroup(id) == null) draftVpn = null }
         Store.save(this, s)
         storeStamp = Store.stamp(this)
         askLocalNetwork()
-        if (reload && Status.read(this).state == Status.State.ON) {
+        // Только что нажали «Включить», а служба ещё не записала «включено» (Xray стартует) — сказать ей тоже:
+        // иначе итог проверки «сразу на лучший» до неё не дошёл бы (критика 02.12, №8).
+        val starting = System.currentTimeMillis() - vpnStartAt < 30_000
+        if ((reload || mustTell) && (Status.read(this).state == Status.State.ON || starting)) {
             // Служба перечитает сама и не тронет туннель, если для пересылки ничего не изменилось.
             TunnelService.start(this)
             ui.postDelayed({ refreshHomeState() }, 700)
@@ -457,20 +478,20 @@ class MainActivity : Activity() {
             startActivityForResult(ask, REQ_VPN)
             return
         }
-        Status.write(this, Status.State.OFF, "")
-        Status.wantKnown(this)
-        Status.want(this, true)
-        TunnelService.start(this)
+        vpnStartAt = System.currentTimeMillis()
+        VpnTile.turnOn(this)
         if (settings.mode.viaVpn) Usage.add(this, settings.vpn)
         // «Включить»: VPN уже идёт на лучшем из прошлой проверки; по новой — все «Авто» сразу на лучший.
-        checkActive(toBest = settings.uses().keys)
+        checkActive(toBest = settings.uses().keys, quick = true)
         followStatus()
     }
 
+    /** Когда нажали «Включить» (см. [save]). */
+    private var vpnStartAt = 0L
+
     fun stopVpn() {
-        Status.wantKnown(this)
-        Status.want(this, false)
-        TunnelService.stop(this)
+        vpnStartAt = 0
+        VpnTile.turnOff(this)
         followStatus()
     }
 
@@ -480,7 +501,7 @@ class MainActivity : Activity() {
      * После «Включить» / «Выключить»: экран — как только служба сменит состояние (Xray на холодную может
      * подниматься секунды), а не через угаданную задержку. Не дольше 10 с, только пока ждём.
      */
-    private fun followStatus() {
+    internal fun followStatus() {
         val token = ++followToken
         val from = Status.read(this).state
         var left = 25
@@ -489,6 +510,8 @@ class MainActivity : Activity() {
             val now = Status.read(this).state
             if (now != from || --left <= 0) {
                 if (form == null) { if (tab == Tab.HOME || tab == Tab.SETTINGS) refreshState() else render() }
+                // VPN включился или выключился — сроки окна (проверки «Авто» — только при включённом) заново.
+                if (now != from && !paused) runDue()
                 return
             }
             ui.postDelayed({ tick() }, 400)
@@ -563,5 +586,7 @@ class MainActivity : Activity() {
         const val REQ_LOCAL = 5
         const val REQ_EXPORT = 3
         const val REQ_IMPORT = 4
+        /** Плитка в шторке не смогла включить сама (нет разрешения на VPN) — окно включает. */
+        const val ACTION_TURN_ON = "io.github.sapronov_maks.shuntway.TURN_ON"
     }
 }

@@ -101,7 +101,7 @@ object Apps {
     }
 }
 
-/** Короткие случайные id прокси и групп (как теги выходов в xray-desk: латиница и цифры). */
+/** Короткие случайные id прокси и групп (как теги выходов в Shuntway для Windows: латиница и цифры). */
 object Ids {
     private val rnd = SecureRandom()
     fun next(): String = (1..8).map { "abcdefghijkmnpqrstuvwxyz23456789"[rnd.nextInt(32)] }.joinToString("")
@@ -221,6 +221,9 @@ object AlwaysOn {
     fun lockdown(ctx: Context): Boolean = prefs(ctx).getBoolean("lockdown", false)
     fun set(ctx: Context, on: Boolean, lockdown: Boolean) =
         prefs(ctx).edit().putBoolean("always_on", on).putBoolean("lockdown", lockdown).apply()
+    /** Строку «Постоянный VPN выключен» на «Выходах» скрыли («Скрыть») — дальше только в «Настройках». */
+    fun hintHidden(ctx: Context): Boolean = prefs(ctx).getBoolean("always_hint_hidden", false)
+    fun hideHint(ctx: Context) = prefs(ctx).edit().putBoolean("always_hint_hidden", true).apply()
 }
 
 /** Приложения, которым недавно меняли правило, — первыми при нажатии на поиск в «Правилах» (п. 12 отзыва 02.12). */

@@ -44,22 +44,6 @@ internal fun MainActivity.option(title: String, note: String, warn: Boolean, on:
         setOnClickListener { pick() }
     }
 
-private fun MainActivity.groupHead(s: String): View = text(s, 12f, C.MUTED, bold = true).apply {
-    setBackgroundColor(C.SURFACE2)
-    setPadding(dp(14), dp(10), dp(14), dp(6))
-}
-
-/** Как в списке «Выходов»: тип · IP · страна · отклик; у HTTP и с выключенным UDP — «без UDP» (п. 20 отзыва 02.12). */
-private fun MainActivity.proxyNote(p: Proxy): String {
-    val c = p.check
-    val state = when {
-        c == null -> "не проверялся"
-        !c.ok -> "не ответил в ${c.at}"
-        else -> listOf(c.ip, Checker.country(c.country), "${c.ms} мс").filter { it.isNotEmpty() }.joinToString(" · ")
-    }
-    return listOf(p.kind.typeName, state).joinToString(" · ") + if (!p.udp) " · без UDP" else ""
-}
-
 /**
  * Выбор выхода (В14, В15 отзыва 02.12). Сверху — что делать без прокси: withDefault — «Без правила» (для
  * приложений: ничего не менять, как остальные), «Через VPN», «Напрямую», «Блок»; proxiesOnly — только прокси. Ниже —
@@ -526,6 +510,9 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
     val body = vbox(14)
     val checkLine = text(p?.let { proxyLine(it) } ?: "не проверялся", 12f, C.CHIP_TEXT, mono = true, lines = 1)
     var noUdp = p?.noUdp ?: false
+    // Итог кнопки «Проверить» — для того, что проверяли: сохраняется вместе с прокси (если адрес не меняли после).
+    var tested: Pair<ProxyKind, Check>? = null
+    val checkDot = dot(p?.let(::proxyDot) ?: C.GREY_DOT)
 
     fun build(): Proxy? {
         val id = p?.id ?: ("p" + Ids.next())
@@ -547,7 +534,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
             val s = ProxyServer(a, pt, user.text.toString().trim(), pass.text.toString())
             if (type == 0) ProxyKind.Http(s) else ProxyKind.Socks(s)
         }
-        val keepCheck = p?.check?.takeIf { kind == k }
+        val keepCheck = tested?.takeIf { it.first == k }?.second ?: p?.check?.takeIf { kind == k }
         return Proxy(id, name.text.toString().trim(), k, keepCheck, noUdp && k !is ProxyKind.Http)
     }
 
@@ -602,14 +589,19 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
         body.addView(hbox(10) {
             background = shape(C.SURFACE, 12, C.BORDER)
             pad(12, 8)
-            addView(dot(p?.let(::proxyDot) ?: C.GREY_DOT))
+            addView(checkDot.detached())
             addView(checkLine.detached(), lp(0, WRAP_CONTENT, 1f))
             addView(soft("Проверить") {
                 val pr = build() ?: return@soft
                 checkLine.text = "проверка…"
                 Thread {
                     val c = Checker.check(this@proxyEditView, pr)
-                    ui.post { checkLine.text = proxyLine(pr.copy(check = c)) }
+                    ui.post {
+                        val done = pr.copy(check = c)
+                        tested = pr.kind to c
+                        checkLine.text = proxyLine(done)
+                        (checkDot.background as? GradientDrawable)?.setColor(proxyDot(done))
+                    }
                 }.start()
             })
         })

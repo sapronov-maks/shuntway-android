@@ -44,6 +44,13 @@ struct _HevSocks5SessionData
     int sw_up_eof;
     /* UDP в блок: пакеты потока отбрасываются, сессия живёт до тишины. */
     int sw_drop;
+    /* Выход сессии (строка таблицы; у «Авто» — сервер-кандидат): по нему
+     * служба закрывает соединения мёртвого сервера (sw_tunnel_drop). */
+    const struct _XaExit *sw_exit;
+    /* Ключ сайта для счёта неудач и «через Xray молчит дольше 10 с»: неудача
+     * уже засчитана, соединение ждёт до потолка. */
+    unsigned sw_key;
+    int sw_slow;
 };
 
 struct _HevSocks5SessionIface
@@ -59,6 +66,10 @@ void *hev_socks5_session_iface (void);
 void hev_socks5_session_run (HevSocks5Session *self);
 void hev_socks5_session_terminate (HevSocks5Session *self);
 int hev_socks5_session_idle_wait (HevSocks5Session *self, int released);
+
+/* shuntway: срок ожидания первого ответа через Xray вышел — засчитать неудачу
+ * (для «Авто») и ждать дальше до потолка; 0 — не тот случай, сессия кончается. */
+int sw_session_late_slow (HevSocks5Session *self);
 
 void hev_socks5_session_set_task (HevSocks5Session *self, HevTask *task);
 HevListNode *hev_socks5_session_get_node (HevSocks5Session *self);

@@ -12,7 +12,7 @@
 #include <time.h>
 
 /* shuntway: через сколько простоя отдавать память стека (как SESSION_IDLE_RELEASE_TIME туннеля). */
-#define SW_IDLE_RELEASE_MS 1000
+#define SW_IDLE_RELEASE_MS 5000
 #include <hev-sys.h>
 #ifndef _WIN32
 #include <netinet/tcp.h>

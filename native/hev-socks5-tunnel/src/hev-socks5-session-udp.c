@@ -12,6 +12,11 @@
 #include <string.h>
 
 #include <lwip/udp.h>
+#include <lwip/icmp.h>
+#include <lwip/ip.h>
+#include <lwip/inet_chksum.h>
+#include <lwip/prot/icmp.h>
+#include <lwip/prot/icmp6.h>
 
 #include <hev-task.h>
 #include <hev-task-io.h>
@@ -260,6 +265,53 @@ hev_socks5_session_udp_fwd_b (HevSocks5SessionUDP *self, char *buf,
     return 1;
 }
 
+/*
+ * shuntway: «порт недоступен» в ответ на пакет p (полезная нагрузка UDP). Мы
+ * внутри разбора пакета lwIP — заголовки IP ещё на месте (так же делает сам
+ * lwIP для пакета без получателя). Отправитель — адрес, куда слало приложение:
+ * свой адрес lwIP (127.0.0.1) ядро с tun отбросило бы как поддельный.
+ */
+static void
+sw_icmp_unreach (struct pbuf *p)
+{
+    struct netif *netif = netif_default;
+    u16_t hlen = ip_current_header_tot_len () + UDP_HLEN;
+    struct pbuf *q;
+    u16_t len;
+
+    if (!netif || pbuf_header_force (p, (s16_t)hlen) != 0)
+        return;
+    /* Заголовок IP и 8 байт за ним — как у lwIP. */
+    len = LWIP_MIN (p->tot_len, ip_current_header_tot_len () + 8);
+    q = pbuf_alloc (PBUF_IP, 8 + len, PBUF_RAM);
+    if (q) {
+        u8_t *h = q->payload;
+        memset (h, 0, 8);
+        pbuf_copy_partial (p, h + 8, len, 0);
+        if (ip_current_is_v6 ()) {
+            struct icmp6_hdr *ih = (struct icmp6_hdr *)h;
+            ih->type = ICMP6_TYPE_DUR;
+            ih->code = ICMP6_DUR_PORT;
+            ih->chksum = ip6_chksum_pseudo (q, IP6_NEXTH_ICMP6, q->tot_len,
+                                            ip6_current_dest_addr (),
+                                            ip6_current_src_addr ());
+            ip6_output_if_src (q, ip6_current_dest_addr (),
+                               ip6_current_src_addr (), 64, 0,
+                               IP6_NEXTH_ICMP6, netif);
+        } else {
+            struct icmp_echo_hdr *ih = (struct icmp_echo_hdr *)h;
+            ih->type = ICMP_DUR;
+            ih->code = ICMP_DUR_PORT;
+            ih->chksum = inet_chksum (h, q->len);
+            ip4_output_if_src (q, ip4_current_dest_addr (),
+                               ip4_current_src_addr (), ICMP_TTL, 0,
+                               IP_PROTO_ICMP, netif);
+        }
+        pbuf_free (q);
+    }
+    pbuf_remove_header (p, hlen);
+}
+
 static void
 udp_recv_handler (void *arg, struct udp_pcb *pcb, struct pbuf *p,
                   const ip_addr_t *addr, u16_t port)
@@ -274,8 +326,11 @@ udp_recv_handler (void *arg, struct udp_pcb *pcb, struct pbuf *p,
         return;
     }
 
-    /* shuntway: поток в блоке — пакет в никуда, сессия ждёт тишины. */
+    /* shuntway: поток в блоке — ответ «порт недоступен» (ICMP), как сделал бы
+     * закрытый порт: приложение (QUIC в браузере и т.п.) сразу узнаёт и уходит
+     * на TCP, а не повторяет пакеты секундами. Сессия ждёт тишины. */
     if (self->data.sw_drop) {
+        sw_icmp_unreach (p);
         pbuf_free (p);
         hev_task_wakeup (self->data.task);
         return;

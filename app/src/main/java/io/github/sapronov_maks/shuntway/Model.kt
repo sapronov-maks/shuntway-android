@@ -4,7 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /*
- * Настройки. JSON — тот же по форме, что в xray-desk (группы, прокси с тегом "type", цель "via"),
+ * Настройки. JSON — тот же по форме, что в Shuntway для Windows (группы, прокси с тегом "type", цель "via"),
  * чтобы логику и разбор ссылок переносить без переделки. Хранится в файлах приложения
  * (пароли прокси — открытым текстом, только внутри приложения; в git не попадают).
  */
@@ -38,7 +38,7 @@ data class ProxyServer(
     val pass: String = "",
 )
 
-/** VLESS — поля как в xray-desk (`model.rs`, `Vless`). */
+/** VLESS — поля как в Shuntway для Windows (`model.rs`, `Vless`). */
 data class Vless(
     val address: String,
     val port: Int,
@@ -93,9 +93,18 @@ sealed class ProxyKind {
             // Адрес и порт: vnext (VLESS/VMess), servers (Trojan, Shadowsocks, SOCKS, HTTP) или прямо в settings.
             val s = o.optJSONObject("settings") ?: JSONObject()
             val first = listOfNotNull(s.optJSONArray("vnext")?.optJSONObject(0), s.optJSONArray("servers")?.optJSONObject(0), s)
-                .firstOrNull { it.has("address") } ?: JSONObject()
-            host = first.optString("address")
-            hostPort = first.optString("port").toIntOrNull() ?: 0
+                .firstOrNull { it.has("address") }
+            // WireGuard: «адрес:порт» одной строкой у первого пира (`[v6]:порт` — в скобках). Без этого такие
+            // серверы подписки выпадали как «без адреса» (критика 02.12).
+            val ep = if (first == null) s.optJSONArray("peers")?.optJSONObject(0)?.optString("endpoint").orEmpty() else ""
+            val colon = ep.lastIndexOf(':')
+            if (first == null && colon > 0) {
+                host = ep.substring(0, colon).removePrefix("[").removeSuffix("]")
+                hostPort = ep.substring(colon + 1).toIntOrNull() ?: 0
+            } else {
+                host = first?.optString("address").orEmpty()
+                hostPort = first?.optString("port")?.toIntOrNull() ?: 0
+            }
         }
     }
 
@@ -113,6 +122,7 @@ sealed class ProxyKind {
                 "trojan" -> "Trojan"
                 "shadowsocks" -> "SS"
                 "hysteria2", "hysteria" -> "Hysteria"
+                "wireguard" -> "WireGuard"
                 "socks" -> "SOCKS5"
                 "http" -> "HTTP"
                 else -> protocol.uppercase()

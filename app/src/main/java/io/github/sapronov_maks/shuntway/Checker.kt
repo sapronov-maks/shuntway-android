@@ -13,7 +13,7 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
- * Проверка прокси — только кнопкой (как в xray-desk): один запрос через прокси к
+ * Проверка прокси — только кнопкой (как в Shuntway для Windows): один запрос через прокси к
  * https://www.cloudflare.com/cdn-cgi/trace → отклик, выходной IP (`ip=`) и страна (`loc=`).
  * Окно исключено из VPN, поэтому проверка идёт напрямую к прокси и работает при выключенном VPN.
  * VLESS — тот же запрос через временный Xray в отдельном процессе (CheckService).
@@ -39,12 +39,13 @@ object Checker {
      * считается живым (от такого спасает переход при сбое). IP и страна — от прошлой полной проверки.
      */
     /**
-     * Можно ли проверить лёгкой: сервер слушает TCP. Hysteria, KCP и QUIC — UDP: подключение по TCP ничего не скажет,
-     * такие проверяются полной.
+     * Можно ли проверить лёгкой: сервер слушает TCP. Hysteria, WireGuard, KCP и QUIC — UDP: подключение по TCP ничего
+     * не скажет, такие проверяются полной.
      */
     fun lightable(p: Proxy): Boolean {
+        (p.kind as? ProxyKind.VlessKind)?.let { return it.v.network != "kcp" && it.v.network != "quic" }
         val k = p.kind as? ProxyKind.XrayRaw ?: return true
-        if (k.protocol.startsWith("hysteria")) return false
+        if (k.protocol.startsWith("hysteria") || k.protocol == "wireguard") return false
         val net = runCatching { org.json.JSONObject(k.outbound).optJSONObject("streamSettings")?.optString("network") }.getOrNull()
         return net != "kcp" && net != "quic"
     }
@@ -156,6 +157,8 @@ object Checker {
             2 -> {
                 val u = s.user.toByteArray()
                 val p = s.pass.toByteArray()
+                // В SOCKS5 длина — один байт: длиннее 255 — честная ошибка, а не обрезанная длина.
+                if (u.size > 255 || p.size > 255) throw IllegalStateException("логин или пароль длиннее 255 байт")
                 out.write(byteArrayOf(1, u.size.toByte()) + u + byteArrayOf(p.size.toByte()) + p)
                 out.flush()
                 if (readN(inp, 2)[1].toInt() != 0) throw IllegalStateException("неверный логин")

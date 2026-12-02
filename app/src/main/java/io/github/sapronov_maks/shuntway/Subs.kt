@@ -285,9 +285,18 @@ object Subs {
                 autoName = prev?.autoName.orEmpty(), autoCfg = if (sub.autoAll) sub.autoCfg else prev?.autoCfg ?: AutoCfg(),
                 autoChecked = prev?.autoChecked ?: 0, autoDecided = prev?.autoDecided ?: 0)
         }
+        // Пропал целый раздел, а на его «Авто» правила или общий выход (критика 02.12, №11): не удалять молча —
+        // раздел остаётся серым (все серверы «нет в подписке», «Авто» — блок, а не напрямую), пользователя спрашивают.
+        for (og in old) {
+            if (og.autoId !in used || fresh.any { it.id == og.id }) continue
+            gone++
+            if (!og.proxies.all { it.gone }) newlyGone += og.autoId
+            fresh += og.copy(proxies = og.proxies.map { it.copy(gone = true) }, auto = true)
+        }
         // Пропавшие серверы с правилами — серыми в своей группе (или в прежней, если пропал раздел).
         for (og in old) for (p in og.proxies) {
             if (p.id in ids || p.id !in used) continue
+            if (fresh.any { g -> g.id == og.id && g.proxies.any { it.id == p.id } }) continue
             gone++
             if (!p.gone) newlyGone += p.id
             val kept = p.copy(gone = true)

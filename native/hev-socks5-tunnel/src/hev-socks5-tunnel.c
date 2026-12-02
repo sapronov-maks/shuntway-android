@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <sys/socket.h>
 #include <hev-sys.h>
 
 #ifdef __GLIBC__
@@ -77,6 +78,13 @@ static struct udp_pcb *udp;
 
 static HevTaskMutex mutex;
 static HevTask *task_event;
+/* shuntway: закрыть соединения по команде службы (смена сети — все; мёртвый
+ * сервер «Авто» — его): номер выхода приходит через drop_fds, задача
+ * task_drop закрывает сессии в потоке туннеля. */
+static int drop_fds[2] = { -1, -1 };
+static atomic_int drop_fd = -1;
+static HevTask *task_drop;
+#define SW_DROP_STOP (-2)
 static HevTask *task_lwip_io;
 static HevTask *task_lwip_timer;
 static HevList session_set;
@@ -112,7 +120,13 @@ tcp_all_idle (void)
     struct tcp_pcb *pcb;
 
     for (pcb = tcp_active_pcbs; pcb; pcb = pcb->next) {
-        if (pcb->state != ESTABLISHED)
+        /* shuntway: полузакрытые (одна сторона уже закрыла, данных в пути
+         * нет) тоже ждать нечего: CLOSE_WAIT ждёт сервер, FIN_WAIT_2 —
+         * приложение (если оно так и не закроет — pcb уберётся со следующим
+         * пакетом, как TIME-WAIT). Раньше одно такое соединение будило таймер
+         * 4 раза в секунду до 5 минут (критика 02.12). */
+        if (pcb->state != ESTABLISHED && pcb->state != CLOSE_WAIT &&
+            pcb->state != FIN_WAIT_2)
             return 0;
         if (pcb->unsent || pcb->unacked || pcb->refused_data)
             return 0;
@@ -400,6 +414,14 @@ udp_recv_handler (void *arg, struct udp_pcb *pcb, struct pbuf *p,
         return;
     }
 
+    /* shuntway: адрес назначения потока (addr, port) lwIP ставит pcb только при
+     * доставке пакета — уже после того, как сессия выбрала выход. Без этого
+     * у UDP не было адреса: правила сайтов (QUIC к youtube.com и т.п.) и
+     * «Блок» по IP его не видели, поток шёл в общий выход. Потоки lwIP
+     * различает по источнику — назначение здесь ничего не ломает. */
+    ip_addr_set_ipaddr (&pcb->local_ip, addr);
+    pcb->local_port = port;
+
     udp = hev_socks5_session_udp_new (pcb, &mutex);
     if (!udp) {
         hev_task_unref (task);
@@ -428,6 +450,15 @@ event_task_entry (void *data)
 
     WRITE_ONCE (run, 0);
     atomic_fetch_and (&tsync, ~SYNC_SENT);
+
+    /* shuntway: задача закрытия соединений — тоже до конца. */
+    atomic_store (&drop_fd, -1);
+    if (task_drop) {
+        int stop = SW_DROP_STOP;
+        if (hev_task_io_write (drop_fds[1], &stop, sizeof (stop),
+                               hev_task_io_nowait, NULL) == sizeof (stop))
+            hev_task_join (task_drop);
+    }
 
     /* shuntway: закрыть выход «напрямую» и его соединения. */
     sw_direct_stop ();
@@ -759,6 +790,91 @@ event_task_init (void)
     return 0;
 }
 
+/*
+ * shuntway: закрыть соединения — id ≥ 0 через этот выход (у «Авто» — сервер),
+ * -1 — все. Из любого потока; туннель не запущен — ничего.
+ */
+void
+sw_tunnel_drop (int id)
+{
+    int fd = atomic_load (&drop_fd);
+
+    if (fd < 0 || id < -1)
+        return;
+    if (send (fd, &id, sizeof (id), MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof (id))
+        LOG_W ("sw drop %d: queue full", id);
+}
+
+static void
+drop_task_entry (void *data)
+{
+    int id;
+
+    hev_task_add_fd (task_drop, drop_fds[0], POLLIN);
+    for (;;) {
+        HevListNode *node;
+        int n = 0;
+
+        if (hev_task_io_read (drop_fds[0], &id, sizeof (id), NULL, NULL) !=
+            sizeof (id))
+            break;
+        if (id == SW_DROP_STOP)
+            break;
+        /* Сессия только помечается (как при остановке туннеля): из списка
+         * она уходит сама, когда её задача доработает. */
+        node = hev_list_first (&session_set);
+        for (; node; node = hev_list_node_next (node)) {
+            HevSocks5SessionData *sd;
+
+            sd = container_of (node, HevSocks5SessionData, node);
+            if (id >= 0 && (!sd->sw_exit || sw_exits_index (sd->sw_exit) != id))
+                continue;
+            hev_socks5_session_terminate (sd->self);
+            n++;
+        }
+        LOG_I ("sw drop %d: %d sessions", id, n);
+    }
+    hev_task_del_fd (task_drop, drop_fds[0]);
+}
+
+static int
+drop_task_init (void)
+{
+    if (hev_task_io_socket_socketpair (PF_LOCAL, SOCK_STREAM, 0, drop_fds) < 0) {
+        LOG_E ("sw drop socketpair");
+        return -1;
+    }
+    if ((hev_task_io_fcntl (drop_fds[0], F_SETFD, FD_CLOEXEC) < 0) ||
+        (hev_task_io_fcntl (drop_fds[1], F_SETFD, FD_CLOEXEC) < 0)) {
+        LOG_E ("sw drop cloexec");
+        return -1;
+    }
+    task_drop = hev_task_new (-1);
+    if (!task_drop) {
+        LOG_E ("sw drop task");
+        return -1;
+    }
+    return 0;
+}
+
+static void
+drop_task_fini (void)
+{
+    atomic_store (&drop_fd, -1);
+    if (task_drop) {
+        hev_task_unref (task_drop);
+        task_drop = NULL;
+    }
+    if (drop_fds[0] >= 0) {
+        hev_task_io_close (drop_fds[0]);
+        drop_fds[0] = -1;
+    }
+    if (drop_fds[1] >= 0) {
+        hev_task_io_close (drop_fds[1]);
+        drop_fds[1] = -1;
+    }
+}
+
 static void
 event_task_fini (void)
 {
@@ -876,6 +992,10 @@ hev_socks5_tunnel_init (int tun_fd)
     if (res < 0)
         goto exit;
 
+    res = drop_task_init ();
+    if (res < 0)
+        goto exit;
+
     res = lwip_io_task_init ();
     if (res < 0)
         goto exit;
@@ -917,6 +1037,7 @@ retry:
     mapped_dns_fini ();
     lwip_timer_task_fini ();
     lwip_io_task_fini ();
+    drop_task_fini ();
     event_task_fini ();
     gateway_fini ();
     tunnel_fini ();
@@ -944,6 +1065,10 @@ hev_socks5_tunnel_run (void)
 
     task_event = hev_task_ref (task_event);
     hev_task_run (task_event, event_task_entry, NULL);
+
+    task_drop = hev_task_ref (task_drop);
+    hev_task_run (task_drop, drop_task_entry, NULL);
+    atomic_store (&drop_fd, drop_fds[1]);
 
     task_lwip_io = hev_task_ref (task_lwip_io);
     hev_task_run (task_lwip_io, lwip_io_task_entry, NULL);

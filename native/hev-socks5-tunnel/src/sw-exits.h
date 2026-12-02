@@ -133,6 +133,18 @@ void sw_exits_auto_failover (int idx, int on);
 void sw_exits_auto_verdict (int idx, int id, int dead);
 void sw_exits_fails (int *out, int n);
 
+/* setSingle: все соединения без правила сайта — в блок (все выбранные
+ * приложения в «Блок»): Java о каждом не спрашиваем. */
+#define SW_SINGLE_BLOCK (-3)
+
+/* Номер строки таблицы выходов (0..SW_MAX_EXITS-1) или -1. */
+int sw_exits_index (const SwExit *exit);
+/* Закрыть соединения: id ≥ 0 — через этот выход (у «Авто» — сервер), -1 — все
+ * (смена сети). Из любого потока (hev-socks5-tunnel.c). */
+void sw_tunnel_drop (int id);
+/* Потолок ожидания первого ответа через Xray (после 10 с — неудача, но ждём). */
+#define SW_LATE_CEIL_MS 60000
+
 /* Выход для новой сессии или NULL (блок). host — имя сайта или NULL. */
 const SwExit *sw_exits_route (int proto, const struct sockaddr *src,
                               const struct sockaddr *dst, const char *host);

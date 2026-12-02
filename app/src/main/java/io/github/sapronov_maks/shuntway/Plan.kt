@@ -12,6 +12,18 @@ import android.content.pm.PackageManager
  * все приложения (решение пользователя 29.11: правила сайтов — для всех приложений), а «напрямую»
  * делает C.
  */
+/**
+ * Куда идёт правило «Через VPN» (решение пользователя 02.12): общий выход; не выбран — выход, на который ведёт
+ * больше всего правил; правил нет — самый быстрый отвечавший прокси; нет и его — null (блок). Напрямую — никогда.
+ */
+internal fun Settings.vpnExitId(): String? {
+    vpn?.takeIf { exitExists(it) }?.let { return it }
+    val viaRules = (apps.map { it.target } + sites.map { it.target }).filterIsInstance<Target.Via>()
+        .map { it.proxyId }.filter { exitExists(it) }
+    viaRules.groupingBy { it }.eachCount().maxByOrNull { it.value }?.let { return it.key }
+    return proxies.filter { !it.gone && it.check?.ok == true }.minByOrNull { it.check!!.ms }?.id
+}
+
 class Plan private constructor(
     val mode: Mode,
     /** Не пусто — только эти приложения в VPN. */
@@ -112,7 +124,8 @@ class Plan private constructor(
              */
             fun autoOf(g: Group): Int = ids.getOrPut(g.autoId) {
                 if (autos.size >= 8) return BLOCK.also { warnings += "Слишком много «Авто» (больше 8)" }
-                val chosen = g.autoCandidates().take(16)
+                // Экономия батареи: «Авто» замирает на текущем — остальные кандидаты не нужны (и входы Xray под них).
+                val chosen = g.autoCandidates().take(if (s.ecoOn) 1 else 16)
                 if (chosen.isEmpty()) return BLOCK.also { warnings += "«${g.autoTitle}»: в группе нет серверов" }
                 // Места в таблице — на новых кандидатов и строку «Авто» разом, иначе не добавлять никого.
                 val fresh = chosen.count { it.id !in ids }
@@ -133,8 +146,12 @@ class Plan private constructor(
                 Target.Default -> default
                 Target.Direct -> DIRECT
                 Target.Block -> BLOCK
-                // «Через VPN» — общий выход; не выбран — правило не действует (приложение как без правила).
-                Target.Vpn -> exitOfId(s.vpn).also { if (it == null) warnings += "«Через VPN»: общий выход не выбран — выберите его на «Выходах»" }
+                // «Через VPN» — общий выход; не выбран — самый частый выход правил или самый быстрый; нет ни одного — блок.
+                Target.Vpn -> {
+                    val id = s.vpnExitId()
+                    if (id != null && id != s.vpn) warnings += "«Через VPN»: общий выход не выбран — через «${s.exitTitle(id)}»"
+                    id?.let(::exitOfId) ?: BLOCK.also { warnings += "«Через VPN»: нет ни одного выхода — блок" }
+                }
                 is Target.Via -> exitOfId(t.proxyId) ?: BLOCK.also {
                     warnings += "Правило ведёт на удалённый прокси — блок"
                 }
@@ -184,11 +201,13 @@ class Plan private constructor(
 
             // Всё, что не попало под правило сайта, — в один выход: спрашивать Android не о чем.
             // C проверяет: правило сайта → этот выход → вопрос «чьё соединение».
+            // Блок кодируется отдельно (-1 у C — «спросить»): все выбранные в «Блок» — Java о каждом не спрашиваем.
+            fun one(e: Int) = if (e == BLOCK) Native.SINGLE_BLOCK else e
             val single = when {
                 // Весь телефон или с правилами сайтов: исключений по приложениям нет — всё в общий выход.
-                s.mode.viaVpn || hasSites || allowed.isEmpty() -> if (uids.isEmpty()) fallback else -1
+                s.mode.viaVpn || hasSites || allowed.isEmpty() -> if (uids.isEmpty()) one(fallback) else -1
                 // Только выбранные (в VPN только они): у всех один и тот же выход.
-                else -> uids.values.toSet().singleOrNull()?.takeIf { it != BLOCK } ?: -1
+                else -> uids.values.toSet().singleOrNull()?.let(::one) ?: -1
             }
 
             val direct = fallback == DIRECT || DIRECT in uids.values || siteRules.any { it.second == DIRECT }

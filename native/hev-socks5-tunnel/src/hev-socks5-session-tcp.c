@@ -38,6 +38,9 @@ task_io_yielder (HevTaskYieldType type, void *data)
     int res;
 
     res = hev_socks5_task_io_yielder (type, data);
+    /* shuntway: первый ответ через Xray запаздывает — ждать до потолка. */
+    if (res < 0 && sw_session_late_slow (self))
+        res = 0;
     node = hev_socks5_session_get_node (self);
     hev_socks5_tunnel_update_session (node);
 

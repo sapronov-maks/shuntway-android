@@ -91,14 +91,16 @@ internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false
     // Итоги копятся и сохраняются (файл + строки) не чаще раза в полсекунды, а не после каждого прокси.
     val done = LinkedHashMap<String, Check>()
     var flushAt = false
-    fun flush() {
+    // Промежуточные итоги — только в памяти (строки на экране); файл — один раз в конце: запись настроек большой
+    // подписки в главном потоке дважды в секунду давала рывки (критика 02.12).
+    fun flush(final: Boolean = false) {
         flushAt = false
         if (done.isNotEmpty()) {
             var s = settings
             done.forEach { (id, c) -> s = s.withCheck(id, c) }
             done.clear()
-            save(s, reload = false)
-        }
+            if (final) save(s, reload = false) else settings = s
+        } else if (final) save(settings, reload = false)
         if (!isFinishing) refreshRows()
     }
     // c == null — проверить не дали (окно ушло в фон): итога нет, «проверка…» снимается.
@@ -106,12 +108,12 @@ internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false
         val same = copies[serverKey(p.kind)].orEmpty()
         same.forEach { cp ->
             checking -= cp.id
-            if (c != null) done[cp.id] = c
+            if (c != null) { done[cp.id] = c; checkedAt[cp.id] = System.currentTimeMillis() }
         }
         if (c?.ok == true) okCount += same.size
         if (c != null && !c.ok && same.any { it.id in settings.uses() }) Journal.add(this, true, "Проверка: ${p.title} (${p.kind.typeName}) не ответил")
         if (--left == 0) {
-            flush()
+            flush(final = true)
             refreshAfterCheck()
             if (!quiet && todo.size > 1 && !isFinishing) toast("Проверено ${todo.size}, отвечают $okCount")
             then?.invoke()
@@ -301,7 +303,8 @@ private val connTick = object : Runnable {
         val a = act ?: return
         // Ушли с экрана, открыли форму или пауза — сбор останавливается (служба больше не спрашивает Android
         // о каждом соединении); вернутся на экран — начнётся снова.
-        if (a.tab != MainActivity.Tab.CONNECTIONS || a.form != null || a.connPaused) {
+        // VPN выключен — спрашивать службу каждую секунду незачем; включат — экран начнёт сбор заново.
+        if (a.tab != MainActivity.Tab.CONNECTIONS || a.form != null || a.connPaused || !a.vpnOn()) {
             a.stopConnections()
             return
         }
@@ -352,7 +355,8 @@ internal fun MainActivity.connectionsView(): View {
         // Собираем, только пока открыт этот экран.
         control.watch(true)
         connTick.act = this
-        ui.postDelayed(connTick, 1000)
+        // Журнал ведётся — накопленное показать сразу, а не через секунду «Пока ничего».
+        ui.postDelayed(connTick, if (settings.connLog) 0 else 1000)
     }
     // Название, пауза и что собирается — закреплены сверху (как шапка «Выходов»), листается только список.
     pinned = vbox(6) {
@@ -550,8 +554,8 @@ internal fun MainActivity.settingsView(): View = page {
             "Если Android закроет VPN (сам он его не включит), придёт уведомление — нажатие включит снова. Смотрит раз в " +
                 "15 минут, пока телефон не спит, без пробуждений.$ecoTag",
             settings.notifyDown, warnOn = false) {
+            // save сам скажет службе (сторож включится или снимется).
             save(settings.copy(notifyDown = !settings.notifyDown))
-            if (vpnOn()) TunnelService.start(this@settingsView)
             render()
         }.apply { pad(14, 10) })
     })

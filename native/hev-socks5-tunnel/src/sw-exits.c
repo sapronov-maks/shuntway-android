@@ -85,6 +85,11 @@ static volatile int eco;
 static int event_fds[2] = { -1, -1 };
 static pthread_once_t event_once = PTHREAD_ONCE_INIT;
 
+/* Счёт неудач и состояние «Авто» меняют и задача туннеля (итоги соединений),
+ * и потоки Java (⟳, контрольная проверка): одна блокировка на всё это
+ * (критика 02.12, №3). Держится на время пары сравнений — не ждёт ввода. */
+static pthread_mutex_t auto_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static SwExit exits[SW_MAX_EXITS];
 static volatile int fails[SW_MAX_EXITS];
 static SwAuto autos[SW_MAX_AUTO];
@@ -123,10 +128,12 @@ sw_exits_clear (void)
     n_sites = 0;
     single = -1;
     direct_wanted = 0;
+    pthread_mutex_lock (&auto_lock);
     memset ((void *)fails, 0, sizeof (fails));
     memset ((void *)autos, 0, sizeof (autos));
     memset (lastfail, 0, sizeof (lastfail));
     memset (excused, 0, sizeof (excused));
+    pthread_mutex_unlock (&auto_lock);
 }
 
 int
@@ -146,9 +153,14 @@ sw_exits_set_auto (int id, int idx, const int *ids, int n)
     exit_free (&exits[id]);
     exits[id].type = SW_EXIT_AUTO;
     exits[id].auto_idx = idx;
+    pthread_mutex_lock (&auto_lock);
     autos[idx].n = n;
     autos[idx].cur = 0;
+    /* Новый план: прежнее подозрение и «не отвечает ни один» — не его. */
+    autos[idx].down = 0;
+    autos[idx].suspect = 0;
     memcpy (autos[idx].cands, ids, n * sizeof (int));
+    pthread_mutex_unlock (&auto_lock);
     return 0;
 }
 
@@ -161,31 +173,46 @@ sw_exits_reorder_auto (int idx, const int *ids, int n)
     if (idx < 0 || idx >= SW_MAX_AUTO)
         return -1;
     a = &autos[idx];
+    pthread_mutex_lock (&auto_lock);
     if (a->n < 1 || n != a->n)
-        return -1;
+        goto fail;
     /* Только тот же набор серверов: в порядке ли, проверяется по каждому. */
     for (i = 0; i < n; i++) {
         for (j = 0; j < n && a->cands[j] != ids[i]; j++)
             ;
         if (j == n)
-            return -1;
+            goto fail;
     }
-    /* Сессии читают cands и cur без блокировки: любой промежуточный вид —
-     * всё равно сервер этой группы. */
     for (i = 0; i < n; i++)
         a->cands[i] = ids[i];
     a->cur = 0;
     a->down = 0;
     a->suspect = 0;
     fails[ids[0]] = 0;
+    pthread_mutex_unlock (&auto_lock);
     return 0;
+
+fail:
+    pthread_mutex_unlock (&auto_lock);
+    return -1;
+}
+
+int
+sw_exits_index (const SwExit *exit)
+{
+    if (exit < exits || exit >= exits + SW_MAX_EXITS)
+        return -1;
+    return exit - exits;
 }
 
 void
 sw_exits_auto_failover (int idx, int on)
 {
-    if (idx >= 0 && idx < SW_MAX_AUTO)
-        autos[idx].failover = on;
+    if (idx < 0 || idx >= SW_MAX_AUTO)
+        return;
+    pthread_mutex_lock (&auto_lock);
+    autos[idx].failover = on;
+    pthread_mutex_unlock (&auto_lock);
 }
 
 static time_t
@@ -206,8 +233,9 @@ sw_exits_auto_verdict (int idx, int id, int dead)
     if (idx < 0 || idx >= SW_MAX_AUTO || id < 0 || id >= SW_MAX_EXITS)
         return;
     a = &autos[idx];
+    pthread_mutex_lock (&auto_lock);
     if (a->n < 1)
-        return;
+        goto out;
     if (dead) {
         if (a->n > 1 && a->cands[a->cur] == id) {
             if (a->down < 1000000)
@@ -215,6 +243,9 @@ sw_exits_auto_verdict (int idx, int id, int dead)
             a->cur = (a->cur + 1) % a->n;
             fails[a->cands[a->cur]] = 0;
             LOG_I ("auto %d: exit %d dead, next %d", idx, id, a->cands[a->cur]);
+            /* Висящие на мёртвом сервере соединения — закрыть: приложения
+             * переподключатся уже через следующий, а не ждут до минуты. */
+            sw_tunnel_drop (id);
         }
     } else {
         /* Сервер жив: сайты последних неудач — «прощены» на 30 минут. */
@@ -239,22 +270,34 @@ sw_exits_auto_verdict (int idx, int id, int dead)
         LOG_I ("auto %d: exit %d alive, sites excused", idx, id);
     }
     a->suspect = 0;
+out:
+    pthread_mutex_unlock (&auto_lock);
 }
 
 int
 sw_exits_auto_down (int idx)
 {
-    if (idx < 0 || idx >= SW_MAX_AUTO || autos[idx].n < 1)
+    int res;
+
+    if (idx < 0 || idx >= SW_MAX_AUTO)
         return 0;
-    return autos[idx].down >= autos[idx].n;
+    pthread_mutex_lock (&auto_lock);
+    res = autos[idx].n > 0 && autos[idx].down >= autos[idx].n;
+    pthread_mutex_unlock (&auto_lock);
+    return res;
 }
 
 int
 sw_exits_auto_current (int idx)
 {
-    if (idx < 0 || idx >= SW_MAX_AUTO || autos[idx].n < 1)
+    int res;
+
+    if (idx < 0 || idx >= SW_MAX_AUTO)
         return -1;
-    return autos[idx].cands[autos[idx].cur];
+    pthread_mutex_lock (&auto_lock);
+    res = autos[idx].n > 0 ? autos[idx].cands[autos[idx].cur] : -1;
+    pthread_mutex_unlock (&auto_lock);
+    return res;
 }
 
 int
@@ -622,12 +665,14 @@ broken:
 void
 sw_exits_set_eco (int on)
 {
+    pthread_mutex_lock (&auto_lock);
     eco = on;
     if (on) {
         /* Прежний счёт ни к чему: при экономии он не ведётся. */
         memset ((void *)fails, 0, sizeof (fails));
         memset (lastfail, 0, sizeof (lastfail));
     }
+    pthread_mutex_unlock (&auto_lock);
 }
 
 unsigned
@@ -693,16 +738,19 @@ sw_exits_report (const SwExit *exit, int ok, unsigned key)
 
     if (eco || id < 0 || id >= SW_MAX_EXITS)
         return;
+    pthread_mutex_lock (&auto_lock);
+    if (eco)
+        goto out;
     if (ok) {
         fails[id] = 0;
         for (i = 0; i < SW_MAX_AUTO; i++)
             if (autos[i].n > 0 && autos[i].cands[autos[i].cur] == id)
                 autos[i].down = 0;
-        return;
+        goto out;
     }
     /* Сайт, про который уже знаем, что сервер ни при чём, — не в счёт. */
     if (is_excused (id, key))
-        return;
+        goto out;
     if (fails[id] < 1000000) {
         lastfail[id][fails[id] % SW_AUTO_FAILS] = key;
         fails[id]++;
@@ -721,6 +769,8 @@ sw_exits_report (const SwExit *exit, int ok, unsigned key)
             }
         }
     }
+out:
+    pthread_mutex_unlock (&auto_lock);
 }
 
 static void *
@@ -775,8 +825,10 @@ sw_exits_fails (int *out, int n)
 {
     int i;
 
+    pthread_mutex_lock (&auto_lock);
     for (i = 0; i < n && i < SW_MAX_EXITS; i++)
         out[i] = fails[i];
+    pthread_mutex_unlock (&auto_lock);
 }
 
 const SwExit *
@@ -801,6 +853,8 @@ sw_exits_route (int proto, const struct sockaddr *src,
         id = site;
     else if (single >= 0)
         id = single;
+    else if (single == SW_SINGLE_BLOCK)
+        return NULL;
     else
         id = route_ask (proto, src, dst, host, site);
 
@@ -811,9 +865,14 @@ sw_exits_route (int proto, const struct sockaddr *src,
     /* «Авто» — в текущего кандидата группы. */
     if (e->type == SW_EXIT_AUTO) {
         SwAuto *a = &autos[e->auto_idx];
-        if (a->n < 1)
+        int cur = -1;
+        pthread_mutex_lock (&auto_lock);
+        if (a->n > 0)
+            cur = a->cands[a->cur];
+        pthread_mutex_unlock (&auto_lock);
+        if (cur < 0)
             return NULL;
-        e = &exits[a->cands[a->cur]];
+        e = &exits[cur];
     }
     if (e->type == SW_EXIT_BLOCK || !e->srv.addr[0])
         return NULL;

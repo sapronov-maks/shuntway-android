@@ -37,6 +37,7 @@ internal fun MainActivity.applyDraft() {
     // «Авто», выбранное только что, — сразу на лучший по проверке; прежнее — по обычной логике (не прыгать).
     checkActive(toBest = s.uses().keys - before)
     render()
+    followStatus()
 }
 
 internal fun MainActivity.cancelDraft() {
@@ -65,7 +66,7 @@ internal fun Settings.uses(): Map<String, List<Use>> {
     // «Через VPN» в режимах «Всё через VPN…» — тот же общий выход, что у всего телефона: отдельно не пишем.
     fun idOf(t: Target): String? = when (t) {
         is Target.Via -> t.proxyId
-        Target.Vpn -> if (mode.viaVpn) null else vpn
+        Target.Vpn -> if (mode.viaVpn && exitExists(vpn)) null else vpnExitId()
         else -> null
     }
     if (mode.viaVpn) add(vpn, Use.Phone)
@@ -87,7 +88,7 @@ internal fun Settings.referencedIds(): Set<String> = buildSet {
     sites.forEach { (it.target as? Target.Via)?.let { t -> add(t.proxyId) } }
 }
 
-/** «весь телефон», «Telegram, Claude», «сайт example.org»; больше трёх — «и ещё N». */
+/** «весь телефон», «Telegram, Chrome», «сайт example.org»; больше трёх — «и ещё N». */
 internal fun MainActivity.useText(list: List<Use>): String {
     val names = list.map {
         when (it) {
@@ -106,13 +107,19 @@ internal fun MainActivity.useText(list: List<Use>): String {
  * все; решение пользователя 02.12); остальные — по обычной логике. Экономия батареи — ничего не проверять: «Авто»
  * замерло на текущем сервере.
  */
-internal fun MainActivity.checkActive(onlyUnchecked: Boolean = false, toBest: Set<String> = emptySet()) {
+internal fun MainActivity.checkActive(onlyUnchecked: Boolean = false, toBest: Set<String> = emptySet(),
+                                      quick: Boolean = false) {
     if (settings.ecoOn) return
-    val list = settings.usedProxies().filter { !onlyUnchecked || it.check == null }
-    if (list.isEmpty()) return
+    // quick («Включить», решение 02.12): проверенные меньше 10 мин назад — по прошлому итогу; остальные — лёгкой
+    // проверкой (только подключение), без второго Xray в `:check`.
+    val fresh = System.currentTimeMillis() - FRESH_MS
+    val list = settings.usedProxies().filter {
+        (!onlyUnchecked || it.check == null) && (!quick || it.check == null || (checkedAt[it.id] ?: 0) < fresh)
+    }
+    if (list.isEmpty() && toBest.isEmpty()) return
     // После проверки — у групп с «Авто» лучший сервер в начало; VPN перечитает и сменит сервер на ходу, туннель
     // не пересобирается (кроме случая, когда сменился сам набор кандидатов).
-    checkProxies(list, quiet = true) {
+    checkProxies(list, quiet = true, light = quick) {
         // Проверены не все серверы группы — срок проверки «Авто» не сдвигается, выбор — по тем же правилам, что на ПК.
         val used = settings.uses().keys
         var changed = false
@@ -124,6 +131,9 @@ internal fun MainActivity.checkActive(onlyUnchecked: Boolean = false, toBest: Se
         if (changed) save(settings.copy(groups = groups))
     }
 }
+
+/** Сколько итог проверки считается свежим для «Включить». */
+private const val FRESH_MS = 10 * 60_000L
 
 /**
  * Проверить группы целиком и выбрать «Авто» по итогам (как «Проверить группу» на ПК): текущий не отвечает — на
@@ -273,32 +283,49 @@ private fun MainActivity.homeBody(on: Boolean, s: Settings): View {
             })
         }
 
-        // Пока «Постоянный VPN» выключен, Android может закрыть VPN сам — подсказать и дать дорогу к переключателю.
-        if (on && AlwaysOn.known(this@homeBody) == false) addView(row({ openVpnSettings() }) {
+        // Пока «Постоянный VPN» выключен, Android может закрыть VPN сам — одной строкой (п. 26 отзыва 02.12): нажатие —
+        // настройка Android, «Скрыть» — больше не показывать здесь (состояние и дорога к ней — в «Настройках»).
+        val plaque = if (on && AlwaysOn.known(this@homeBody) == false && !AlwaysOn.hintHidden(this@homeBody)) row({ openVpnSettings() }) {
             background = pressable(shape(C.WARN_BG, 12, C.WARN_LINE), 12)
-            addView(vbox(2) {
-                addView(text("Настройка Android «Постоянный VPN» не включена", 14f, C.WARN, bold = true))
-                addView(text("С ним Android включает VPN сам, и после перезагрузки: ⚙ у Shuntway → «Постоянный VPN»", 12f, C.WARN_SOFT))
-            }, lp(0, WRAP_CONTENT, 1f))
-            addView(icon(R.drawable.ic_external, C.WARN, 18))
-        })
-        if (draftModeNow == Mode.SELECTED) addView(selectedAppsCard())
+            pad(12, 0, 4, 0)
+            minimumHeight = dp(44)
+            contentDescription = "«Постоянный VPN» выключен. Открыть настройку Android"
+            addView(text("«Постоянный VPN» выключен", 13f, C.WARN, bold = true, lines = 1), lp(0, WRAP_CONTENT, 1f))
+            addView(icon(R.drawable.ic_external, C.WARN, 16))
+            addView(text("Скрыть", 13f, C.WARN_SOFT, bold = true).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(40)
+                pad(10, 0)
+                background = pressable(ColorDrawable(0), 10)
+                setOnClickListener { AlwaysOn.hideHint(this@homeBody); render() }
+            })
+        }.also { addView(it) } else null
 
-        // Прокси
-        addView(hbox(8) {
-            addView(soft("Добавить прокси", R.drawable.ic_plus) { pasteSheet() }, lp(0, WRAP_CONTENT, 1f))
-            if (s.proxies.isNotEmpty()) addView(soft("Проверить все", R.drawable.ic_refresh) {
-                checkProxies(s.proxies.filter { it.matches(homeQuery.trim().lowercase()) && it.passes(homeFilter) })
-            }, lp(0, WRAP_CONTENT, 1f))
-        })
         if (s.proxies.isEmpty()) {
+            addView(soft("Добавить прокси", R.drawable.ic_plus) { pasteSheet() })
             addView(text("Прокси ещё нет. «Добавить прокси» — вставить список ссылок или ввести вручную.", 14f, C.MUTED))
             return@page
         }
+        // Поиск, «Проверить все» и «Добавить прокси» — одной строкой; пока ищут — поле на всю строку (п. 26).
         val listBox = vbox()
-        if (s.proxies.size > 8) addView(searchField(homeQuery, "Поиск: имя, адрес, IP, страна") {
-            if (it != homeQuery) { homeQuery = it; exitRows(listBox, on) }
+        val actions = mutableListOf<View>()
+        fun searching(has: Boolean) {
+            val on2 = has || homeQuery.isNotEmpty()
+            actions.forEach { it.visibility = if (on2) View.GONE else View.VISIBLE }
+            plaque?.visibility = if (on2) View.GONE else View.VISIBLE
+        }
+        addView(hbox(6) {
+            val field = searchField(homeQuery, "Поиск: имя, IP, страна", onFocus = { searching(it) }) {
+                if (it != homeQuery) { homeQuery = it; exitRows(listBox, on) }
+            }
+            addView(field, lp(0, dp(44), 1f))
+            actions += iconAction(R.drawable.ic_refresh, "Проверить все") {
+                checkProxies(s.proxies.filter { it.matches(homeQuery.trim().lowercase()) && it.passes(homeFilter) })
+            }
+            actions += iconAction(R.drawable.ic_plus, "Добавить прокси") { pasteSheet() }
+            actions.forEach { addView(it, LinearLayout.LayoutParams(dp(44), dp(44))) }
         })
+        searching(false)
         addView(segmented(filterLabels(s), homeFilter) { i ->
             homeFilter = i; render()
         }.also { homeSeg = it })
@@ -433,21 +460,6 @@ private fun MainActivity.powerButton(on: Boolean, pend: Boolean, error: Boolean)
     }
 }
 
-/** «Всё напрямую, кроме…»: какие приложения идут через VPN — кратко, правка в «Правилах». */
-private fun MainActivity.selectedAppsCard(): View = card {
-    val via = settings.apps.filter { it.target is Target.Via || it.target == Target.Block || it.target == Target.Vpn }
-    addView(row({ rulesSites = false; open(MainActivity.Tab.RULES) }) {
-        addView(vbox(4) {
-            addView(text("Через VPN — только эти", 12f, C.MUTED))
-            if (via.isEmpty()) addView(text("Нет — выберите приложения в «Правилах»", 14f, C.MUTED))
-            via.take(3).forEach { a -> addView(text("${Apps.label(this@selectedAppsCard, a.pkg)}  →  ${targetLabel(a.target)}", 14f)) }
-            if (via.size > 3) addView(text("и ещё ${via.size - 3}", 14f, C.MUTED))
-            if (settings.sites.isNotEmpty()) addView(text("Правил сайтов: ${settings.sites.size}", 14f, C.MUTED))
-        }, lp(0, WRAP_CONTENT, 1f))
-        addView(icon(R.drawable.ic_chevron, 0xFF6E747C.toInt(), 20))
-    })
-}
-
 /**
  * Список: «Часто используемые», «Назначенные» (через что идёт трафик в применённом режиме), затем группы; над
  * разделами подписки — её строка (срок, трафик, обновить, настройки; нажатие — свернуть/развернуть все её разделы).
@@ -476,10 +488,12 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean, pm: PickMode? 
     fun redraw() = exitRows(box, on, pm)
     var count = 0
     var found = 0
+    // Не показано из-за предела строк (не из-за свёрнутых групп) — сказать и без поиска (критика 02.12).
+    var cut = 0
     fun section(title: String, foldId: String, group: Group?, list: List<Proxy>, note: String = "", total: Int = list.size,
                 check: (() -> Unit)? = null, body: (() -> Unit)? = null) {
         found += list.size
-        if (count >= LIMIT) return
+        if (count >= LIMIT) { cut += list.size; return }
         val folded = !open && Fold.folded(this@exitRows, foldId, group?.proxies?.size ?: total, group?.sameAs.orEmpty().isNotEmpty())
         if (childCount > 0) addView(divider())
         addView(hbox(4) {
@@ -514,8 +528,8 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean, pm: PickMode? 
             addView(divider())
             addView(autoRow(group, on, null, pm = pm))
         }
-        for (p in list) {
-            if (count >= LIMIT) return
+        for ((i, p) in list.withIndex()) {
+            if (count >= LIMIT) { cut += list.size - i; return }
             addView(divider())
             addView(exitRow(p, on, uses[p.id], pm))
             count++
@@ -574,7 +588,8 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean, pm: PickMode? 
         addView(subRow(sub, null) { redraw() })
     }
     if (found == 0 && filtering) addView(text("Ничего не найдено", 14f, C.MUTED).apply { pad(14, 14) })
-    if (found > count && filtering) addView(text("Показаны $count из $found — уточните поиск", 13f, C.MUTED).apply { pad(14, 14) })
+    if (cut > 0) addView(text(if (filtering) "Показаны $count из ${count + cut} — уточните поиск"
+        else "Показаны первые $count — ещё $cut не влезли, найдите их поиском", 13f, C.MUTED).apply { pad(14, 14) })
 }
 
 /**
@@ -585,6 +600,14 @@ internal class PickMode(val current: String?, val query: String, val group: Stri
 
 /** Список выходов для окна выбора. */
 internal fun MainActivity.pickRows(box: LinearLayout, pm: PickMode) = exitRows(box, vpnOn(), pm)
+
+/** Кнопка-значок 44×44 в строке поиска «Выходов» (как «Добавить прокси» — акцентная рамка). */
+private fun MainActivity.iconAction(res: Int, desc: String, onClick: () -> Unit): View = FrameLayout(this).apply {
+    background = pressable(shape(C.ACCENT_BG, 12, C.ACCENT_LINE), 12)
+    contentDescription = desc
+    addView(icon(res, C.ACCENT, 18), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+    setOnClickListener { onClick() }
+}
 
 private fun MainActivity.headButton(desc: String, block: FrameLayout.() -> Unit): FrameLayout = FrameLayout(this).apply {
     contentDescription = desc
@@ -837,11 +860,66 @@ private fun MainActivity.pickExit(p: Proxy) {
 internal fun MainActivity.askGone() {
     val s = settings
     val refs = s.referencedIds()
-    GoneAsk.list(this).forEach { id -> if (s.proxy(id)?.gone != true || id !in refs) GoneAsk.remove(this, id) }
+    GoneAsk.list(this).forEach { id -> if (!s.isGone(id) || id !in refs) GoneAsk.remove(this, id) }
     if (goneOpen) return
-    val p = GoneAsk.list(this).filter { it !in goneAsked }.firstNotNullOfOrNull { s.proxy(it) } ?: return
-    goneAsked += p.id
-    goneDialog(p)
+    val id = GoneAsk.list(this).firstOrNull { it !in goneAsked } ?: return
+    goneAsked += id
+    s.proxy(id)?.let { goneDialog(it) } ?: s.autoGroup(id)?.let { goneSectionDialog(it) }
+}
+
+/** Пропал из подписки: сервер — «нет в подписке»; «Авто» — весь его раздел пропал. */
+private fun Settings.isGone(id: String): Boolean =
+    proxy(id)?.gone ?: autoGroup(id)?.let { g -> g.sub.isNotEmpty() && g.proxies.isNotEmpty() && g.proxies.all { it.gone } } ?: false
+
+/** Раздел подписки пропал целиком, а на его «Авто» правила (критика 02.12, №11): другой выход или «Без правила». */
+internal fun MainActivity.goneSectionDialog(g: Group) {
+    val s = settings
+    val uses = buildList {
+        if (s.vpn == g.autoId) add(Use.Phone)
+        s.apps.filter { (it.target as? Target.Via)?.proxyId == g.autoId }.forEach { add(Use.App(it.pkg)) }
+        s.sites.filter { (it.target as? Target.Via)?.proxyId == g.autoId }.forEach { add(Use.Site(it.pattern)) }
+    }
+    var dialog: android.app.Dialog? = null
+    fun done(to: String?) {
+        save(settings.moveExit(g.autoId, to).let { n -> n.groups.firstOrNull { it.id == g.id }?.let(n::withoutGroup) ?: n })
+        GoneAsk.remove(this, g.autoId)
+        if (GoneAsk.list(this).isEmpty()) runCatching {
+            getSystemService(android.app.NotificationManager::class.java).cancel(TunnelService.NOTE_GONE)
+        }
+        render()
+        ui.post { askGone() }
+    }
+    val box = vbox(12) {
+        addView(text("Раздела «${g.name}» больше нет в подписке «${s.subs.firstOrNull { it.id == g.sub }?.title ?: ""}». " +
+            "Через его «Авто»: ${if (uses.isEmpty()) "ничего" else useText(uses)}. Пока не решите, эти приложения без " +
+            "интернета (серверов нет), напрямую ничего не идёт.", 13f, C.MUTED))
+        addView(vbox {
+            background = shape(C.BG, 14, C.BORDER)
+            clipToOutline = true
+            addView(goneAct("Выбрать другой выход", "прокси, сервер или «Авто» любой группы", { dialog }) {
+                exitPicker("Вместо «${g.autoTitle}»", null, proxiesOnly = true) { t ->
+                    val to = (t as? Target.Via)?.proxyId
+                    if (to != null) done(to)
+                }
+            })
+            addView(divider())
+            addView(goneAct("Без правила", "приложения пойдут как остальные; правила сайтов удалятся; общий выход — не выбран", { dialog }) { done(null) })
+        })
+    }
+    goneOpen = true
+    dialog = sheet("Раздел «${g.name}» пропал из подписки", box).apply { setOnDismissListener { goneOpen = false } }
+}
+
+private fun MainActivity.goneAct(title: String, note: String, dialog: () -> android.app.Dialog?, action: () -> Unit) = hbox(12) {
+    pad(14, 8)
+    minimumHeight = dp(52)
+    background = pressable(ColorDrawable(0), 0)
+    addView(vbox(2) {
+        addView(text(title, 15f, bold = true, lines = 2))
+        if (note.isNotEmpty()) addView(text(note, 12f, C.MUTED, lines = 2))
+    }, lp(0, WRAP_CONTENT, 1f))
+    addView(icon(R.drawable.ic_chevron, 0xFF6E747C.toInt(), 18))
+    setOnClickListener { dialog()?.dismiss(); action() }
 }
 
 /** Что делать с правилами на пропавший сервер: «Авто» его раздела, другой выход или «Без правила». */
@@ -1041,7 +1119,7 @@ private fun MainActivity.autoRow(g: Group, on: Boolean, use: List<Use>?, outside
             contentDescription = "${g.autoTitle}: лучший из группы «${g.name}», ${line.text}"
             if (pm != null) setOnClickListener { pm.pick(g.autoId) }
             else {
-                setOnClickListener { pickDraft(g.autoId) }
+                setOnClickListener { if (settings.isGone(g.autoId)) goneSectionDialog(g) else pickDraft(g.autoId) }
                 // Долгое нажатие — где бы «Авто» ни стояло (группа, «Часто используемые», «Назначенные»): В7.
                 setOnLongClickListener { autoMenu(g); true }
             }

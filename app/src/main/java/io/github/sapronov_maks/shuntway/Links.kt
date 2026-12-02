@@ -6,7 +6,7 @@ import java.net.InetAddress
 import java.net.URLDecoder
 
 /**
- * Разбор вставленного списка прокси — как в xray-desk (`import.rs`, `links.rs`):
+ * Разбор вставленного списка прокси — как в Shuntway для Windows (`import.rs`, `links.rs`):
  * `http://`, `https://`, `socks5://` (`socks5h`, `socks`), `vless://`, `логин:пароль@хост:порт`,
  * `хост:порт:логин:пароль`, `хост:порт`. Строки без схемы не говорят, HTTP это или SOCKS5, —
  * тип выбирает пользователь (один на весь список). Повторы не добавляются.
@@ -148,7 +148,7 @@ object Links {
             }
         }
         if (v.id.isEmpty()) bad("пустой id")
-        // extra — объект JSON с настройками XHTTP (лимиты XMUX и пр.), как в xray-desk; для других транспортов не нужен.
+        // extra — объект JSON с настройками XHTTP (лимиты XMUX и пр.), как в Shuntway для Windows; для других транспортов не нужен.
         if (v.network == "xhttp" && extra.isNotBlank()) {
             val x = runCatching { org.json.JSONTokener(extra).nextValue() }.getOrNull()
             if (x !is org.json.JSONObject) bad("параметр extra — не объект JSON")
@@ -229,7 +229,7 @@ object Links {
 
     /**
      * Адрес правила сайта: домен (www. отрезается, с поддоменами) или IP / подсеть. null — не адрес.
-     * Как `parse_address` в xray-desk; путь и схема (https://…/path) отбрасываются.
+     * Как `parse_address` в Shuntway для Windows; путь и схема (https://…/path) отбрасываются.
      */
     fun siteAddress(text: String): String? {
         var t = text.trim().lowercase()

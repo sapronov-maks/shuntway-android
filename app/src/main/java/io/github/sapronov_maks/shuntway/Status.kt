@@ -19,13 +19,15 @@ object Status {
             val payload = JSONObject().put("state", state.name).put("text", text)
                 .put("pid", android.os.Process.myPid()).toString()
             val f = file(ctx)
-            val tmp = File(f.parentFile, "status.json.tmp")
+            // Своё временное имя у каждого процесса (окно и служба VPN пишут независимо).
+            val tmp = File(f.parentFile, "status.json.${android.os.Process.myPid()}.tmp")
             tmp.writeText(payload)
             if (!tmp.renameTo(f)) {
                 tmp.delete()
                 f.writeText(payload)
             }
         }
+        VpnTile.refresh(ctx)
     }
 
     private fun wantFile(ctx: Context) = File(ctx.filesDir, "want_on")
@@ -66,7 +68,7 @@ object Status {
         if (info.state == State.ON && !vpnAlive(ctx, pid)) {
             val text = if (wanted(ctx)) DOWN else ""
             write(ctx, State.OFF, text)
-            Journal.add(ctx, true, DOWN_LOG)
+            Journal.add(ctx, true, DOWN_LOG + downReason(ctx))
             return Info(State.OFF, text)
         }
         return info
@@ -82,6 +84,32 @@ object Status {
                 java.io.File("/proc/$pid/cmdline").readText().trimEnd('\u0000') == name
             }.getOrDefault(false)) return true
         val am = ctx.getSystemService(ActivityManager::class.java) ?: return true
-        return am.runningAppProcesses?.any { it.processName == name } ?: true
+        // Тот же процесс, что записал «ON»: после гибели службы Android может поднять пустой `:vpn` (будильник
+        // приёмника) — он не VPN (критика 02.12, №1).
+        return am.runningAppProcesses?.any { it.processName == name && (pid <= 0 || it.pid == pid) } ?: true
     }
+
+    /**
+     * Почему Android закрыл процесс VPN в прошлый раз (Android 11+ хранит причины): « — нехватка памяти» и т.п.
+     * Пусто — не узнать.
+     */
+    fun downReason(ctx: Context): String = runCatching {
+        val am = ctx.getSystemService(ActivityManager::class.java) ?: return ""
+        val e = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 10)
+            .firstOrNull { it.processName == ctx.packageName + ":vpn" } ?: return ""
+        val why = when (e.reason) {
+            android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "нехватка памяти"
+            android.app.ApplicationExitInfo.REASON_CRASH -> "сбой приложения"
+            android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "сбой пересылки (C)"
+            android.app.ApplicationExitInfo.REASON_ANR -> "приложение не отвечало"
+            android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "слишком много ресурсов"
+            android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "остановлено в настройках Android"
+            android.app.ApplicationExitInfo.REASON_PACKAGE_UPDATED -> "обновление приложения"
+            android.app.ApplicationExitInfo.REASON_SIGNALED -> "закрыто системой (сигнал ${e.status})"
+            android.app.ApplicationExitInfo.REASON_FREEZER -> "заморожено системой"
+            else -> "причина ${e.reason}"
+        }
+        val desc = e.description?.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty()
+        " — $why$desc"
+    }.getOrDefault("")
 }

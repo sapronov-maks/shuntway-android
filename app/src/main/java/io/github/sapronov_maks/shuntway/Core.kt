@@ -25,8 +25,6 @@ object Core {
 
     val running: Boolean get() = controller?.isRunning == true
 
-    fun version(): String = runCatching { Libv2ray.checkVersionX() }.getOrDefault("")
-
     private fun init(ctx: Context) {
         if (inited) return
         // Гео-базы не нужны (правила — в пересылке на C): папка только для служебных файлов Xray.
@@ -60,6 +58,14 @@ object Core {
         } catch (e: Exception) {
             "Xray не запустился: ${e.message}"
         }
+    }
+
+    /** Примет ли Xray этот сервер: запустить один его вход и сразу остановить. null — да, иначе — ошибка. */
+    fun test(ctx: Context, inbound: Inbound): String? = try {
+        launch(ctx, config(listOf(inbound))).stopLoop()
+        null
+    } catch (e: Exception) {
+        e.message ?: e.javaClass.simpleName
     }
 
     /** Отдельный экземпляр Xray (своя служба VPN или проверка в `:check`); остановить — `stopLoop()`. */
@@ -100,6 +106,9 @@ object Core {
         outs.put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
         return JSONObject().apply {
             put("log", JSONObject().put("loglevel", "warning"))
+            // Тихое соединение — 30 мин, как в пересылке (в Xray по умолчанию 5 мин: пуш и мессенджеры
+            // переподключались бы каждые 5 мин).
+            put("policy", JSONObject().put("levels", JSONObject().put("0", JSONObject().put("connIdle", TunnelService.IDLE_MS / 1000))))
             put("inbounds", ins)
             put("outbounds", outs)
             put("routing", JSONObject().put("domainStrategy", "AsIs").put("rules", rules))
