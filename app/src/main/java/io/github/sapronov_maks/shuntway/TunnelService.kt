@@ -43,16 +43,18 @@ class TunnelService : VpnService() {
             when (code) {
                 CODE_STATE -> reply?.writeString(stateJson().toString())
                 CODE_WATCH -> {
-                    val on = data.readInt() == 1
-                    Router.watch(on)
-                    if (Native.isRunning()) Native.setWatch(on)
+                    Router.watch(data.readInt() == 1)
+                    if (Native.isRunning()) Native.setWatch(Router.watching)
                 }
-                CODE_DRAIN -> reply?.writeString(JSONArray().apply {
-                    Router.drain().forEach {
-                        put(JSONObject().put("t", it.time).put("a", it.app).put("p", it.proto).put("h", it.target)
-                            .put("e", it.exit).put("b", it.blocked).put("s", it.site))
-                    }
-                }.toString())
+                CODE_DRAIN -> {
+                    val (top, rows) = Router.since(data.readLong())
+                    reply?.writeString(JSONObject().put("top", top).put("rows", JSONArray().apply {
+                        rows.forEach {
+                            put(JSONObject().put("n", it.n).put("t", it.time).put("a", it.app).put("p", it.proto).put("h", it.target)
+                                .put("e", it.exit).put("b", it.blocked).put("s", it.site))
+                        }
+                    }).toString())
+                }
                 else -> return super.onTransact(code, data, reply, flags)
             }
             return true
@@ -103,12 +105,34 @@ class TunnelService : VpnService() {
     }
 
     override fun onRevoke() {
-        // Другой VPN включился или пользователь отключил наш в настройках Android.
+        // Другой VPN включился (Happ поднимает свой и при обновлении подписки — отзыв 02.12) или разрешение отозвано
+        // в настройках Android. Включить снова без нажатия пользователя Android не даёт — сказать почему: под кнопкой
+        // и уведомлением.
         work.execute {
             Journal.add(this, true, "VPN отключён системой (включён другой VPN или отозвано разрешение)")
             shutdown()
+            Status.write(this, Status.State.OFF, REVOKED)
+            notifyRevoked()
             stopSelf()
         }
+    }
+
+    /** Уведомление «VPN выключен — его забрало другое приложение»; нажатие — открыть Shuntway. */
+    private fun notifyRevoked() = runCatching {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_ALERT, "VPN выключен системой", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            setSound(null, null)
+            enableVibration(false)
+        })
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        nm.notify(NOTE_REVOKED, Notification.Builder(this, CHANNEL_ALERT)
+            .setSmallIcon(R.drawable.ic_vpn)
+            .setContentTitle("VPN Shuntway выключен")
+            .setContentText("Его забрало другое приложение или отключили в настройках. Нажмите, чтобы открыть.")
+            .setStyle(Notification.BigTextStyle().bigText(REVOKED_LONG))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build())
     }
 
     override fun onDestroy() {
@@ -129,6 +153,7 @@ class TunnelService : VpnService() {
      */
     private fun up(): String? {
         val settings = Store.load(this)
+        runCatching { getSystemService(NotificationManager::class.java).cancel(NOTE_REVOKED) }
         val built = Plan.build(settings, packageManager, packageName)
         val cur = plan
         if (cur != null && cur.key == built.key && Native.isRunning()) {
@@ -140,6 +165,8 @@ class TunnelService : VpnService() {
             }
             val table = Router.Table(cur.table.byUid, cur.table.fallback, built.table.labels)
             plan = cur.withAutos(built.autos, table, built.warnings)
+            Router.keep(settings.connLog)
+            Native.setWatch(Router.watching)
             labels = built.exits.map { it.label }
             Router.setup(getSystemService(ConnectivityManager::class.java), packageManager, table)
             Status.write(this, Status.State.ON, built.warnings.joinToString("\n"))
@@ -169,6 +196,7 @@ class TunnelService : VpnService() {
         Native.setDirect(p.direct)
         for ((pattern, id) in p.sites) Native.addSite(pattern, id)
         Native.setSingle(p.single)
+        Router.keep(settings.connLog)
         Native.setWatch(Router.watching)
         Router.setup(getSystemService(ConnectivityManager::class.java), packageManager, p.table)
 
@@ -247,7 +275,9 @@ class TunnelService : VpnService() {
         val wasOn = active
         active = false
         shutdownTunnel()
-        if (Status.read(this).state != Status.State.ERROR) Status.write(this, Status.State.OFF, "")
+        // Ошибку и уже записанное «выключено» (с причиной — VPN забрало другое приложение) не затираем: onDestroy
+        // после onRevoke зовёт shutdown ещё раз.
+        if (Status.read(this).state == Status.State.ON) Status.write(this, Status.State.OFF, "")
         if (wasOn) Journal.add(this, false, "VPN выключен")
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
@@ -293,6 +323,13 @@ class TunnelService : VpnService() {
         const val CODE_DRAIN = Binder.FIRST_CALL_TRANSACTION + 2
         private const val CHANNEL = "vpn_icon"
         private const val CHANNEL_QUIET = "vpn_quiet"
+        private const val CHANNEL_ALERT = "vpn_alert"
+        private const val NOTE_REVOKED = 2
+        /** Под кнопкой — коротко (шапка закреплена); подробно — в уведомлении. */
+        const val REVOKED = "VPN выключил Android: его забрало другое приложение (Happ и т.п.) или отключили в настройках"
+        private const val REVOKED_LONG = "VPN выключил Android: его забрало другое приложение (например, Happ — и при " +
+            "обновлении подписки) или его отключили в настройках Android. Включите снова. С «Постоянным VPN» у Shuntway " +
+            "другое приложение его не заберёт."
         private const val MTU = 8500
         private const val TUN_IP4 = "198.18.0.1"
         private const val TUN_IP6 = "fc00::1"

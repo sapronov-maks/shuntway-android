@@ -55,9 +55,17 @@ class MainActivity : Activity() {
     internal var appsQuery = ""
     internal var connPaused = false
     internal val connRows = ArrayList<org.json.JSONObject>()
+    /** Последний номер строки журнала соединений, уже показанной в окне. */
+    internal var connSeq = 0L
     internal val checking = HashSet<String>()
+    /** Строки прокси и «Авто» на «Выходах» — ход проверки обновляет их на месте (без пересборки экрана). */
+    internal val rowRefs = HashMap<String, MutableList<RowRef>>()
+    internal val autoRefs = HashMap<String, MutableList<Pair<android.widget.TextView, Boolean>>>()
+    /** Закреплённая часть раздела над прокруткой (на «Выходах» — режим и кнопка); задаёт сам раздел при отрисовке. */
+    internal var pinned: View? = null
 
     private lateinit var content: FrameLayout
+    private lateinit var topBar: LinearLayout
     private lateinit var nav: LinearLayout
     private var pendingStart = false
 
@@ -68,6 +76,10 @@ class MainActivity : Activity() {
         window.setBackgroundDrawable(ColorDrawable(C.BG))
 
         content = FrameLayout(this)
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(C.BG)
+        }
         nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(C.NAV)
@@ -75,6 +87,7 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(C.BG)
+            addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(content, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(View(context).apply { setBackgroundColor(0xFF23262B.toInt()) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
             addView(nav, LinearLayout.LayoutParams(MATCH_PARENT, dp(68)))
@@ -151,6 +164,7 @@ class MainActivity : Activity() {
         val focusHint = focus?.hint?.toString()
         val focusSel = focus?.selectionStart ?: 0
         content.removeAllViews()
+        pinned = null
         val v = form?.invoke() ?: when (tab) {
             Tab.HOME -> homeView()
             Tab.RULES -> rulesView()
@@ -159,14 +173,50 @@ class MainActivity : Activity() {
         }
         content.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         shown = what
-        // Перерисовка (итог проверки, «Соединения») не сбрасывает прокрутку и не уводит из поиска.
-        if (oldScroll > 0) v.firstScroll()?.let { sv -> sv.post { sv.scrollTo(0, oldScroll) } }
+        renderTop()
+        // Перерисовка (итог проверки, «Соединения») не сбрасывает прокрутку и не уводит из поиска. Прокрутка — до
+        // первого кадра (раньше — после него: экран на миг вставал в начало и прыгал обратно — «мерцание», 02.12).
+        if (oldScroll > 0) v.firstScroll()?.let { sv ->
+            sv.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    sv.viewTreeObserver.removeOnPreDrawListener(this)
+                    sv.scrollTo(0, oldScroll)
+                    return true
+                }
+            })
+        }
         if (focusHint != null) v.findEditText(focusHint)?.let { f ->
             f.requestFocus()
             f.setSelection(focusSel.coerceIn(0, f.text.length))
         }
         renderNav()
         syncBack()
+    }
+
+    /**
+     * Над разделом — всегда (п. 15 отзыва 02.12): название и «♡ Поддержать», как строка окна на ПК; под ними —
+     * закреплённая часть раздела ([pinned]). В формах — нет: у них своя шапка с «Назад».
+     */
+    private fun renderTop() {
+        topBar.removeAllViews()
+        if (form != null) { topBar.visibility = View.GONE; return }
+        topBar.visibility = View.VISIBLE
+        topBar.setPadding(dp(20), dp(6), dp(20), dp(8))
+        topBar.addView(hbox(8) {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(text(getString(R.string.app_name), 15f, C.MUTED, bold = true), lp(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(hbox(6) {
+                gravity = Gravity.CENTER_VERTICAL
+                pad(11, 0, 13, 0)
+                minimumHeight = dp(32)
+                background = pressable(shape(0, 18, C.BORDER), 18)
+                contentDescription = "Поддержать проект"
+                addView(icon(R.drawable.ic_heart, 0xFFD77A8E.toInt(), 15))
+                addView(text("Поддержать", 13f, C.MUTED))
+                setOnClickListener { openLink(SUPPORT_URL) }
+            }, LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
+        })
+        pinned?.let { topBar.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }) }
     }
 
     private fun View.firstScroll(): android.widget.ScrollView? = when (this) {

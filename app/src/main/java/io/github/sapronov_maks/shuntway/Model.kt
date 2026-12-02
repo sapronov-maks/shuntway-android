@@ -248,6 +248,8 @@ sealed class Target {
     data object Default : Target()
     data object Direct : Target()
     data object Block : Target()
+    /** Через общий выход VPN (`Settings.vpn`), каким бы он ни был; выход не выбран — не в VPN. */
+    data object Vpn : Target()
     data class Via(val proxyId: String) : Target()
 }
 
@@ -266,6 +268,8 @@ data class Settings(
     val subs: List<Subscription> = emptyList(),
     /** Показывать значок VPN в шторке (уведомление службы). По умолчанию — нет (решение пользователя 01.12). */
     val notifyIcon: Boolean = false,
+    /** Вести журнал соединений всё время, пока VPN включён (а не только пока открыт экран). По умолчанию — нет. */
+    val connLog: Boolean = false,
 ) {
     val proxies: List<Proxy> get() = groups.flatMap { it.proxies }
 
@@ -330,6 +334,7 @@ data class Settings(
         vpn?.let { put("vpn", it) }
         if (subs.isNotEmpty()) put("subs", JSONArray().apply { subs.forEach { put(subJson(it)) } })
         if (notifyIcon) put("notify_icon", true)
+        if (connLog) put("conn_log", true)
     }
 
     companion object {
@@ -347,6 +352,7 @@ data class Settings(
             vpn = o.optString("vpn").ifEmpty { null },
             subs = o.optJSONArray("subs").objects().mapNotNull(::sub),
             notifyIcon = o.optBoolean("notify_icon"),
+            connLog = o.optBoolean("conn_log"),
         )
 
         /** Подписка — те же ключи, что в настройках Windows-версии (`subs`). */
@@ -448,6 +454,7 @@ data class Settings(
         private fun target(t: JSONObject?): Target = when (t?.optString("via")) {
             "direct" -> Target.Direct
             "block" -> Target.Block
+            "vpn" -> Target.Vpn
             "proxy" -> Target.Via(t.optString("id"))
             else -> Target.Default
         }
@@ -456,6 +463,7 @@ data class Settings(
             Target.Default -> JSONObject().put("via", "default")
             Target.Direct -> JSONObject().put("via", "direct")
             Target.Block -> JSONObject().put("via", "block")
+            Target.Vpn -> JSONObject().put("via", "vpn")
             is Target.Via -> JSONObject().put("via", "proxy").put("id", t.proxyId)
         }
 

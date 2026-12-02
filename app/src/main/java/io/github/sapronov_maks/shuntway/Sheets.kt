@@ -48,19 +48,15 @@ private fun MainActivity.groupHead(s: String): View = text(s, 12f, C.MUTED, bold
     setPadding(dp(14), dp(10), dp(14), dp(6))
 }
 
+/** Как в списке «Выходов»: тип · IP · страна · отклик; у HTTP и с выключенным UDP — «без UDP» (п. 20 отзыва 02.12). */
 private fun MainActivity.proxyNote(p: Proxy): String {
     val c = p.check
-    return when {
-        p.kind is ProxyKind.Http -> "HTTP — без UDP: звонки и игры не пойдут" + if (c != null && !c.ok) " · не ответил" else ""
-        p.noUdp -> "${p.kind.typeName} — UDP выключен" + when {
-            c == null -> ""
-            !c.ok -> " · не ответил"
-            else -> " · ${c.ms} мс"
-        }
-        c == null -> if (p.kind.core) "${p.kind.typeName} — через Xray" else "${p.kind.typeName} · не проверялся"
-        !c.ok -> "${p.kind.typeName} — не ответил в ${c.at}"
-        else -> "${p.kind.typeName} · ${c.ms} мс"
+    val state = when {
+        c == null -> "не проверялся"
+        !c.ok -> "не ответил в ${c.at}"
+        else -> listOf(c.ip, Checker.country(c.country), "${c.ms} мс").filter { it.isNotEmpty() }.joinToString(" · ")
     }
+    return listOf(p.kind.typeName, state).joinToString(" · ") + if (!p.udp) " · без UDP" else ""
 }
 
 /**
@@ -103,8 +99,12 @@ internal fun MainActivity.exitPicker(title: String, current: Target?, withDefaul
             if (withDefault) add(option("По умолчанию",
                 if (settings.mode.viaVpn) "как весь телефон — ${settings.exitTitle(settings.vpn) ?: "выход VPN"}"
                 else "не в VPN (режим «${Mode.SELECTED.title}»)", false, current == Target.Default) { pick(Target.Default) })
+            // «Через VPN» — через общий выход, каким бы он ни был (решение пользователя 02.12).
+            val vpnTitle = settings.exitTitle(settings.vpn)
+            add(option("Через VPN", if (vpnTitle != null) "общий выход — $vpnTitle" else "общий выход не выбран — нажмите на прокси на «Выходах»",
+                vpnTitle == null, current == Target.Vpn) { pick(Target.Vpn) })
             add(option("Напрямую", "мимо прокси", false, current == Target.Direct) { pick(Target.Direct) })
-            add(option("Блок", "без интернета", false, current == Target.Block) { pick(Target.Block) })
+            add(option("Блок", "запретить интернет — работает, когда VPN включён", false, current == Target.Block) { pick(Target.Block) })
         }
         if (many && cur != null && q.isEmpty() && groupId == null) {
             add(groupHead("Сейчас"))
@@ -188,12 +188,14 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
     var dialog: android.app.Dialog? = null
     val whole = settings.mode.viaVpn && settings.vpn == p.id
     val apps = settings.apps.filter { (it.target as? Target.Via)?.proxyId == p.id }
-    fun act(title: String, note: String, accent: Boolean, action: () -> Unit) = hbox(12) {
+    val sites = settings.sites.filter { (it.target as? Target.Via)?.proxyId == p.id }
+    val fromSub = settings.groupOf(p.id)?.sub.orEmpty().isNotEmpty()
+    fun act(title: String, note: String, accent: Boolean, danger: Boolean = false, action: () -> Unit) = hbox(12) {
         pad(14, 8)
         minimumHeight = dp(52)
         background = pressable(ColorDrawable(0), 0)
         addView(vbox(2) {
-            addView(text(title, 15f, if (accent) C.ACCENT else C.TEXT, bold = true, lines = 1))
+            addView(text(title, 15f, if (danger) C.DANGER else if (accent) C.ACCENT else C.TEXT, bold = true, lines = 1))
             if (note.isNotEmpty()) addView(text(note, 12f, C.MUTED, lines = 2))
         }, lp(0, WRAP_CONTENT, 1f))
         addView(icon(R.drawable.ic_chevron, 0xFF6E747C.toInt(), 18))
@@ -216,8 +218,27 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
             addView(divider())
             addView(act("Проверить", "Отклик, выходной IP и страна", false) { checkProxies(listOf(p)) })
             addView(divider())
+            // Убрать из «Назначенных»: правила приложений и сайтов на него — «по умолчанию» / удаляются (п. 2 отзыва 02.12).
+            if (apps.isNotEmpty() || sites.isNotEmpty()) {
+                addView(act("Убрать из правил",
+                    listOfNotNull(
+                        apps.takeIf { it.isNotEmpty() }?.let { a -> "приложения: " + a.joinToString(", ") { Apps.label(this@useSheet, it.pkg) } + " — станут «по умолчанию»" },
+                        sites.takeIf { it.isNotEmpty() }?.let { "правил сайтов: ${it.size} — удалятся" },
+                    ).joinToString("; "), false) {
+                    confirm("Убрать «${p.title}» из правил?", listOfNotNull(
+                        apps.takeIf { it.isNotEmpty() }?.let { a ->
+                            a.joinToString(", ") { Apps.label(this@useSheet, it.pkg) } + (if (a.size == 1) " станет" else " станут") + " «по умолчанию»."
+                        },
+                        sites.takeIf { it.isNotEmpty() }?.let { "Правила сайтов на него удалятся: " + it.joinToString(", ") { s -> s.pattern } + "." },
+                    ).joinToString(" "), "Убрать") {
+                        save(settings.copy(apps = settings.apps - apps.toSet(), sites = settings.sites - sites.toSet()))
+                        render()
+                    }
+                })
+                addView(divider())
+            }
             // Сервер подписки меняет только её обновление (как на ПК); здесь — лишь «Блокировать UDP».
-            if (settings.groupOf(p.id)?.sub.orEmpty().isNotEmpty()) addView(act(
+            if (fromSub) addView(act(
                 if (p.noUdp) "UDP заблокирован — разрешить" else "Блокировать UDP",
                 "Для серверов без UDP или если оператор режет UDP к прокси", false) {
                 save(settings.copy(groups = settings.groups.map { g ->
@@ -225,7 +246,19 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
                 }))
                 render()
             })
-            else addView(act("Изменить", "Адрес, логин, UDP, группа, удалить", false) { form = { proxyEditView(p) }; render() })
+            else addView(act("Изменить", "Адрес, логин, UDP, группа", false) { form = { proxyEditView(p) }; render() })
+            // Удалить — прямо отсюда, как «Удалить» в меню прокси на ПК (п. 3 отзыва 02.12). Сервер подписки — только
+            // если пропал из неё: остальные возвращает обновление.
+            if (!fromSub || p.gone) {
+                addView(divider())
+                addView(act("Удалить", if (whole) "Сейчас это общий выход — сначала выберите другой" else
+                    "Правила на него станут «по умолчанию», правила сайтов на него удалятся", false, danger = true) {
+                    if (whole && vpnOn()) { toast("Это общий выход — сначала выберите другой и «Переключить»"); return@act }
+                    confirm("Удалить «${p.title}»?", "Правила на этот прокси станут «по умолчанию», правила сайтов на него удалятся.", "Удалить") {
+                        save(settings.withoutProxy(p.id)); render()
+                    }
+                })
+            }
         })
     }
     dialog = sheet(if (added) "Добавлен: ${p.title}" else p.title, box)
@@ -261,6 +294,8 @@ internal fun MainActivity.appChooser(p: Proxy) {
             list.addView(row({
                 dialog?.dismiss()
                 save(settings.withApp(a.pkg, Target.Via(p.id)))
+                RecentRules.add(this, a.pkg)
+                Usage.add(this, p.id)
                 if (!vpnOn()) startVpn()
                 toast("${a.label} через ${p.title}")
                 render()
@@ -316,7 +351,8 @@ internal fun MainActivity.groupChooser(selected: String?, onPick: (String) -> Un
 }
 
 /** Галочка с пояснением (как флажок в окне на ПК). */
-internal fun MainActivity.checkRow(title: String, note: String, on: Boolean, toggle: () -> Unit): View = hbox(12) {
+/** [warnOn] — включённое подсвечивается как предупреждение (UDP, разделы); для обычных настроек — нет. */
+internal fun MainActivity.checkRow(title: String, note: String, on: Boolean, warnOn: Boolean = true, toggle: () -> Unit): View = hbox(12) {
     gravity = Gravity.TOP
     pad(0, 6)
     background = pressable(ColorDrawable(0), 10)
@@ -327,7 +363,7 @@ internal fun MainActivity.checkRow(title: String, note: String, on: Boolean, tog
     }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { topMargin = dp(1) })
     addView(vbox(3) {
         addView(text(title, 15f, bold = true))
-        addView(text(note, 12f, if (on) C.WARN_SOFT else C.MUTED))
+        addView(text(note, 12f, if (on && warnOn) C.WARN_SOFT else C.MUTED))
     }, lp(0, WRAP_CONTENT, 1f))
     setOnClickListener { toggle() }
 }
@@ -420,10 +456,7 @@ internal fun MainActivity.pasteSheet() {
     })
     refresh()
     dialog = sheet("Добавить прокси", vbox(14) {
-        addView(segmented(listOf("Вставить", "Вручную", "Подписка"), 0) { i ->
-            if (i == 1) { dialog?.dismiss(); form = { proxyEditView(null) }; render() }
-            if (i == 2) { dialog?.dismiss(); form = { subFormView(null) }; render() }
-        })
+        addView(addTabs(0) { dialog?.dismiss() })
         addView(text("Ссылки или строки, по одной в строке: http://, socks5://, vless://, ip:порт:логин:пароль. Повторы не добавляются.",
             12f, C.MUTED))
         addView(input, lp())
@@ -432,6 +465,20 @@ internal fun MainActivity.pasteSheet() {
         addView(groupBox, lp())
     }, add)
 }
+
+/**
+ * «Вставить / Вручную / Подписка» — один и тот же переключатель в окне вставки и в формах «Вручную» и «Подписка»:
+ * способ можно сменить, не закрывая добавление (п. 23 отзыва 02.12).
+ */
+internal fun MainActivity.addTabs(selected: Int, close: () -> Unit = {}): View =
+    segmented(listOf("Вставить", "Вручную", "Подписка"), selected) { i ->
+        close()
+        when (i) {
+            0 -> { form = null; render(); pasteSheet() }
+            1 -> { form = { proxyEditView(null) }; render() }
+            else -> { form = { subFormView(null) }; render() }
+        }
+    }
 
 private fun key(k: ProxyKind): String = when (k) {
     is ProxyKind.Http -> "h|${k.server.address.lowercase()}|${k.server.port}|${k.server.user}"
@@ -480,6 +527,7 @@ internal fun MainActivity.siteSheet(rule: SiteRule?, prefill: String = "") {
             val list = if (rule == null) others + SiteRule(a, target)
                 else settings.sites.map { if (it == rule) SiteRule(a, target) else it }.filter { it == SiteRule(a, target) || it.pattern != a }
             save(settings.copy(sites = list))
+            Usage.addTarget(this@siteSheet, target)
             rulesSites = true
             dialog?.dismiss()
             render()
@@ -548,6 +596,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
 
     fun fill() {
         body.removeAllViews()
+        if (p == null) body.addView(addTabs(1))
         body.addView(segmented(listOf("HTTP", "SOCKS5", "Ссылка"), type) { i -> type = i; err.text = ""; fill() })
         body.addView(labeled("Название", name))
         if (type == 2) {

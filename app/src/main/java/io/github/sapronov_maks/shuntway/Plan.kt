@@ -128,6 +128,8 @@ class Plan private constructor(
                 Target.Default -> default
                 Target.Direct -> DIRECT
                 Target.Block -> BLOCK
+                // «Через VPN» — общий выход; не выбран — правило не действует (приложение как без правила).
+                Target.Vpn -> exitOfId(s.vpn).also { if (it == null) warnings += "«Через VPN»: общий выход не выбран — выберите его на «Выходах»" }
                 is Target.Via -> exitOfId(t.proxyId) ?: BLOCK.also {
                     warnings += "Правило ведёт на удалённый прокси — блок"
                 }

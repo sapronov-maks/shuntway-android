@@ -21,7 +21,7 @@ import org.json.JSONObject
 private const val PAGE_PAD = 20
 
 internal fun MainActivity.page(block: LinearLayout.() -> Unit): View = scroll(vbox(14) {
-    pad(PAGE_PAD, 20, PAGE_PAD, 24)
+    pad(PAGE_PAD, 6, PAGE_PAD, 24)
     block()
 })
 
@@ -52,26 +52,42 @@ internal fun MainActivity.targetLabel(t: Target): String = when (t) {
     Target.Default -> if (settings.mode.viaVpn) "как все" else "не в VPN"
     Target.Direct -> "Напрямую"
     Target.Block -> "Блок"
+    Target.Vpn -> "VPN · " + (settings.exitTitle(settings.vpn) ?: "выход не выбран")
     is Target.Via -> settings.exitTitle(t.proxyId) ?: "удалён"
 }
 
 internal fun MainActivity.targetPill(t: Target): View = when (t) {
     is Target.Via -> pill(targetLabel(t), C.OK_TEXT, C.OK_BG, 12f)
+    Target.Vpn -> if (settings.exitExists(settings.vpn)) pill(targetLabel(t), C.OK_TEXT, C.OK_BG, 12f) else pill(targetLabel(t), C.WARN, C.WARN_BG, 12f)
     Target.Block -> pill("Блок", C.WARN, C.WARN_BG, 12f)
     else -> pill(targetLabel(t), C.CHIP_TEXT, C.CHIP, 12f)
 }
 
 /**
+ * Сервер «как есть» — для проверки: у подписки один и тот же сервер лежит в нескольких разделах (бывает 183 строки
+ * на 77 серверов) под разными id; выход Xray — без тега.
+ */
+internal fun serverKey(k: ProxyKind): String = when (k) {
+    is ProxyKind.XrayRaw -> runCatching { org.json.JSONObject(k.outbound).apply { remove("tag") }.toString() }.getOrDefault(k.outbound)
+    else -> Settings.kindJson(k).toString()
+}
+
+/**
  * Проверка по кнопке (и используемых — при включении): HTTP/SOCKS5 — по 8 одновременно напрямую; серверы через
  * Xray (VLESS, подписки) — пачками по 40 одним временным Xray в `:check`, как «Проверить группу» на ПК.
+ * Одинаковый сервер в разных разделах — один раз, итог — всем его копиям (п. 4 отзыва 02.12). Ход — на месте
+ * (точки и строки, [refreshRows]), экран пересобирается один раз в конце; итог — «Проверено N, отвечают M».
  */
-internal fun MainActivity.checkProxies(list: List<Proxy>, then: (() -> Unit)? = null) {
-    val todo = list.filter { it.id !in checking && !it.gone }
+internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false, then: (() -> Unit)? = null) {
+    val todo = list.filter { it.id !in checking && !it.gone }.distinctBy { it.id }
     if (todo.isEmpty()) { then?.invoke(); return }
+    val copies = todo.groupBy { serverKey(it.kind) }
+    val reps = copies.values.map { it.first() }
     checking += todo.map { it.id }
-    render()
-    var left = todo.size
-    // Итоги копятся и сохраняются (файл + экран) не чаще раза в полсекунды, а не после каждого прокси.
+    if (tab == MainActivity.Tab.HOME && form == null && rowRefs.isNotEmpty()) refreshRows() else render()
+    var left = reps.size
+    var okCount = 0
+    // Итоги копятся и сохраняются (файл + строки) не чаще раза в полсекунды, а не после каждого прокси.
     val done = LinkedHashMap<String, Check>()
     var flushAt = false
     fun flush() {
@@ -82,24 +98,28 @@ internal fun MainActivity.checkProxies(list: List<Proxy>, then: (() -> Unit)? = 
             done.clear()
             save(s, reload = false)
         }
-        if (!isFinishing && form == null) render()
+        if (!isFinishing) refreshRows()
     }
     // c == null — проверить не дали (окно ушло в фон): итога нет, «проверка…» снимается.
     fun result(p: Proxy, c: Check?) = ui.post {
-        checking -= p.id
-        if (c != null) {
-            done[p.id] = c
-            if (!c.ok && p.id in settings.assignedIds()) Journal.add(this, true, "Проверка: ${p.title} (${p.kind.typeName}) не ответил")
+        val same = copies[serverKey(p.kind)].orEmpty()
+        same.forEach { cp ->
+            checking -= cp.id
+            if (c != null) done[cp.id] = c
         }
+        if (c?.ok == true) okCount += same.size
+        if (c != null && !c.ok && same.any { it.id in settings.uses() }) Journal.add(this, true, "Проверка: ${p.title} (${p.kind.typeName}) не ответил")
         if (--left == 0) {
             flush()
+            if (!isFinishing && form == null) render()
+            if (!quiet && todo.size > 1 && !isFinishing) toast("Проверено ${todo.size}, отвечают $okCount")
             then?.invoke()
         } else if (!flushAt) {
             flushAt = true
             ui.postDelayed({ if (flushAt) flush() }, 500)
         }
     }
-    val (viaXray, plain) = todo.partition { it.kind.core }
+    val (viaXray, plain) = reps.partition { it.kind.core }
     if (plain.isNotEmpty()) {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
         plain.forEach { p -> pool.execute { result(p, Checker.check(this, p)) } }
@@ -136,6 +156,7 @@ private fun MainActivity.appsBlock(box: LinearLayout) = with(box) {
     }
     addView(search)
     val ruled = s.apps.filter { it.target != Target.Default }
+    val recent = RecentRules.top(this@appsBlock, 3)
     addView(hbox(8) {
         addView(chip("С правилами · ${ruled.size}", !appsAll) { appsAll = false; render() })
         addView(chip("Все · ${Apps.all(this@appsBlock).size}", appsAll) { appsAll = true; render() })
@@ -145,6 +166,18 @@ private fun MainActivity.appsBlock(box: LinearLayout) = with(box) {
     fun fill() {
         list.removeAllViews()
         val q = appsQuery.trim().lowercase()
+        // Нажали на поиск, ещё ничего не ввели — сразу 3 последних, кому меняли правило (п. 12 отзыва 02.12).
+        if (q.isEmpty() && search.hasFocus() && recent.isNotEmpty()) {
+            list.addView(text("Недавние", 12f, C.MUTED, bold = true).apply {
+                setBackgroundColor(C.SURFACE2)
+                setPadding(dp(14), dp(10), dp(14), dp(6))
+            })
+            recent.forEach { pkg ->
+                list.addView(divider())
+                list.addView(appRow(pkg, Apps.label(this@appsBlock, pkg)))
+            }
+            return
+        }
         val items = (if (appsAll || q.isNotEmpty()) Apps.all(this@appsBlock).map { it.pkg }
             else ruled.map { it.pkg }).let { pk ->
             (pk + if (q.isNotEmpty()) ruled.map { it.pkg } else emptyList()).distinct()
@@ -158,19 +191,11 @@ private fun MainActivity.appsBlock(box: LinearLayout) = with(box) {
         }
         items.take(300).forEachIndexed { i, (pkg, label) ->
             if (i > 0) list.addView(divider())
-            list.addView(row({ appExit(pkg, label) }) {
-                addView(ImageView(context).apply {
-                    Apps.iconInto(this@appsBlock, pkg, this)
-                }, LinearLayout.LayoutParams(dp(40), dp(40)))
-                addView(vbox(2) {
-                    addView(text(label, 15f, bold = true, lines = 1))
-                    addView(text(pkg, 11f, C.FAINT, mono = true, lines = 1))
-                }, lp(0, WRAP_CONTENT, 1f))
-                addView(targetPill(settings.appTarget(pkg)))
-            })
+            list.addView(appRow(pkg, label))
         }
     }
     fill()
+    search.setOnFocusChangeListener { _, _ -> fill() }
     search.addTextChangedListener(object : TextWatcher {
         override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -180,13 +205,34 @@ private fun MainActivity.appsBlock(box: LinearLayout) = with(box) {
         Mode.ALL_VPN -> "Режим «${s.mode.title}»: правила сейчас не действуют — весь телефон идёт через выход VPN."
         Mode.ALL -> "Остальные приложения — через ${s.exitTitle(s.vpn) ?: "выход VPN"} (режим «${s.mode.title}»). " +
             "Правило сайта главнее правила приложения."
-        Mode.SELECTED -> "Режим «${s.mode.title}»: в VPN только приложения с прокси. Правило сайта главнее правила приложения."
+        Mode.SELECTED -> "Режим «${s.mode.title}»: в VPN только приложения с прокси или «Через VPN» (общий выход — " +
+            "${s.exitTitle(s.vpn) ?: "не выбран"}). Правило сайта главнее правила приложения."
     }, 12f, if (s.mode.rules) C.MUTED else C.WARN_SOFT))
 }
 
+private fun MainActivity.appRow(pkg: String, label: String): View = row({ appExit(pkg, label) }) {
+    addView(ImageView(context).apply {
+        Apps.iconInto(this@appRow, pkg, this)
+    }, LinearLayout.LayoutParams(dp(40), dp(40)))
+    addView(vbox(2) {
+        addView(text(label, 15f, bold = true, lines = 1))
+        addView(text(pkg, 11f, C.FAINT, mono = true, lines = 1))
+    }, lp(0, WRAP_CONTENT, 1f))
+    addView(targetPill(settings.appTarget(pkg)))
+}
+
+/** Выход приложения; после выбора поиск очищается, клавиатура прячется (п. 21 отзыва 02.12). */
 private fun MainActivity.appExit(pkg: String, label: String) {
     exitPicker(label, settings.appTarget(pkg), withDefault = true) { t ->
-        save(settings.withApp(pkg, t)); render()
+        save(settings.withApp(pkg, t))
+        RecentRules.add(this, pkg)
+        Usage.addTarget(this, t)
+        appsQuery = ""
+        currentFocus?.let { f ->
+            getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(f.windowToken, 0)
+            f.clearFocus()
+        }
+        render()
     }
 }
 
@@ -218,7 +264,7 @@ private fun MainActivity.sitesBlock(box: LinearLayout) = with(box) {
 // ---------- Соединения ----------
 
 private const val CONN_LIST = "conn-list"
-private const val CONN_MAX = 200
+private const val CONN_MAX = 500
 
 private val connTick = object : Runnable {
     var act: MainActivity? = null
@@ -230,7 +276,12 @@ private val connTick = object : Runnable {
             a.stopConnections()
             return
         }
-        val fresh = a.control.drain()
+        val got = a.control.drain(a.connSeq)
+        val top = got?.optLong("top") ?: a.connSeq
+        // Служба VPN перезапускалась — номера начались заново: показанное остаётся, берём всё новое.
+        if (got != null && top < a.connSeq) a.connSeq = 0
+        val fresh = got?.optJSONArray("rows") ?: org.json.JSONArray()
+        if (fresh.length() > 0) a.connSeq = fresh.getJSONObject(fresh.length() - 1).optLong("n", a.connSeq)
         if (fresh.length() > 0) {
             val list = a.window.decorView.findViewWithTag<android.widget.LinearLayout>(CONN_LIST)
             val wasEmpty = a.connRows.isEmpty()
@@ -272,8 +323,11 @@ internal fun MainActivity.connectionsView(): View {
         })
         addView(hbox(8) {
             addView(dot(if (on && !connPaused) C.ACCENT else C.GREY_DOT, 8))
-            addView(text(if (on) "Собираются, только пока экран открыт · нажмите — правило для сайта"
-                else "VPN выключен — соединений нет", 12f, C.MUTED), lp(0, WRAP_CONTENT, 1f))
+            addView(text(when {
+                !on -> "VPN выключен — соединений нет"
+                settings.connLog -> "Журнал ведётся всё время, пока VPN включён · нажмите — правило для сайта"
+                else -> "Собираются, только пока экран открыт. Чтобы видеть всё — «Настройки» → «Журнал соединений»"
+            }, 12f, C.MUTED), lp(0, WRAP_CONTENT, 1f))
         })
         if (connRows.isEmpty() && on) addView(text("Пока ничего. Откройте любое приложение, которое идёт через VPN.", 14f, C.MUTED))
         addView(vbox(8) {
@@ -342,6 +396,18 @@ internal fun MainActivity.settingsView(): View = page {
             val on = !settings.notifyIcon
             if (on) askNotifications()
             save(settings.copy(notifyIcon = on))
+            render()
+        }.apply { pad(14, 10) })
+    })
+
+    addView(section("Соединения"))
+    addView(card {
+        addView(checkRow("Вести журнал соединений",
+            "Пока VPN включён, запоминаются последние 500 соединений: какое приложение, куда, через какой выход — видно в " +
+                "«Соединениях», даже если экран был закрыт. Выключено — собираются, только пока экран открыт. " +
+                "Немного расходует батарею.",
+            settings.connLog, warnOn = false) {
+            save(settings.copy(connLog = !settings.connLog))
             render()
         }.apply { pad(14, 10) })
     })

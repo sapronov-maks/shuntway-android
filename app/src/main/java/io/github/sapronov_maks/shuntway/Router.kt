@@ -12,21 +12,26 @@ import java.util.Locale
 
 /**
  * Какой выход у соединения: правило сайта (решил C) или приложение-владелец (uid от Android) → правило.
- * Таблица собирается при включении VPN. Пока открыт экран «Соединения», каждое соединение ещё и
- * записывается в короткий список (только в памяти, 300 строк).
+ * Таблица собирается при включении VPN. Пока открыт экран «Соединения» или включена настройка «Вести журнал
+ * соединений», каждое соединение ещё и записывается в список (только в памяти службы, последние 500, с номерами —
+ * окно забирает новые с последнего номера).
  */
 object Router {
     class Table(val byUid: Map<Int, Int>, val fallback: Int, val labels: Map<Int, String>)
 
     /** Строка экрана «Соединения». */
-    data class Entry(val time: String, val app: String, val proto: String, val target: String, val exit: String,
+    data class Entry(val n: Long, val time: String, val app: String, val proto: String, val target: String, val exit: String,
                      val blocked: Boolean, val site: Boolean)
 
     @Volatile private var cm: ConnectivityManager? = null
     @Volatile private var pm: PackageManager? = null
     @Volatile private var table = Table(emptyMap(), -1, emptyMap())
-    @Volatile var watching = false
-        private set
+    /** Журнал ведётся всё время, пока VPN включён (настройка). */
+    @Volatile private var keep = false
+    /** Открыт экран «Соединения». */
+    @Volatile private var window = false
+    val watching: Boolean get() = keep || window
+    private var seq = 0L
 
     private val log = ArrayDeque<Entry>()
     private val names = HashMap<Int, String>()
@@ -40,12 +45,17 @@ object Router {
     }
 
     fun watch(on: Boolean) {
-        watching = on
-        if (!on) synchronized(log) { log.clear() }
+        window = on
+        if (!watching) synchronized(log) { log.clear() }
     }
 
-    /** Новые строки с последнего вызова. */
-    fun drain(): List<Entry> = synchronized(log) { log.toList().also { log.clear() } }
+    fun keep(on: Boolean) {
+        keep = on
+        if (!watching) synchronized(log) { log.clear() }
+    }
+
+    /** Номер последней строки (служба перезапущена — номера начались заново) и строки после [after]. */
+    fun since(after: Long): Pair<Long, List<Entry>> = synchronized(log) { seq to log.filter { it.n > after } }
 
     fun route(proto: Int, src: ByteArray, srcPort: Int, dst: ByteArray, dstPort: Int, host: String?, site: Int): Int {
         val t = table
@@ -69,11 +79,11 @@ object Router {
             Plan.DIRECT -> "напрямую"
             else -> table.labels[id] ?: "?"
         }
-        val e = Entry(fmt.format(Date()), appName(uid), if (proto == 17) "UDP" else "TCP", target, exit,
-            id == Plan.BLOCK, site)
+        val time = fmt.format(Date())
+        val app = appName(uid)
         synchronized(log) {
-            log.addLast(e)
-            while (log.size > 300) log.removeFirst()
+            log.addLast(Entry(++seq, time, app, if (proto == 17) "UDP" else "TCP", target, exit, id == Plan.BLOCK, site))
+            while (log.size > 500) log.removeFirst()
         }
     }
 

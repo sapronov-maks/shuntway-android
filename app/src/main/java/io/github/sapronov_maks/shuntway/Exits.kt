@@ -9,6 +9,8 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupWindow
+import android.widget.TextView
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 
 /*
  * «Выходы» — главный раздел, как на ПК: сверху режим (выпадашка) и кнопка «Включено», ниже весь список прокси
@@ -41,23 +43,58 @@ internal fun MainActivity.cancelDraft() {
     render()
 }
 
-/** Прокси, через которые сейчас идёт трафик: выход (в режимах «Всё через VPN…») и правила (если действуют). */
-internal fun Settings.usedProxies(): List<Proxy> {
-    val ids = LinkedHashSet<String>()
-    if (mode.viaVpn) vpn?.let { ids += it }
-    if (mode.rules) {
-        apps.forEach { (it.target as? Target.Via)?.let { t -> ids += t.proxyId } }
-        sites.forEach { (it.target as? Target.Via)?.let { t -> ids += t.proxyId } }
-    }
-    // У «Авто» — только кандидаты, которые реально в работе (до 16, как в Plan), а не вся группа.
-    return ids.flatMap { id -> autoGroup(id)?.autoCandidates()?.take(16) ?: listOfNotNull(proxy(id)) }.distinctBy { it.id }
+/** Где используется выход: весь телефон, приложение, сайт. */
+internal sealed class Use {
+    data object Phone : Use()
+    data class App(val pkg: String) : Use()
+    data class Site(val pattern: String) : Use()
 }
 
-/** Назначенные — где-то выбранные (выход, приложения, сайты), как группа «Назначенные» на ПК. */
-internal fun Settings.assignedIds(): Set<String> = buildSet {
+/**
+ * «Назначенные» (решение пользователя 02.12): через что трафик идёт в применённом режиме — общий выход в режимах
+ * «Всё через VPN…» и выходы правил приложений и сайтов там, где правила действуют. Id выхода → где он используется.
+ * Выбранное, но не применённое кнопкой — не здесь.
+ */
+internal fun Settings.uses(): Map<String, List<Use>> {
+    val m = LinkedHashMap<String, MutableList<Use>>()
+    fun add(id: String?, u: Use) {
+        if (id != null && exitExists(id)) m.getOrPut(id) { mutableListOf() } += u
+    }
+    // «Через VPN» в режимах «Всё через VPN…» — тот же общий выход, что у всего телефона: отдельно не пишем.
+    fun idOf(t: Target): String? = when (t) {
+        is Target.Via -> t.proxyId
+        Target.Vpn -> if (mode.viaVpn) null else vpn
+        else -> null
+    }
+    if (mode.viaVpn) add(vpn, Use.Phone)
+    if (mode.rules) {
+        apps.forEach { a -> add(idOf(a.target), Use.App(a.pkg)) }
+        sites.forEach { r -> add(idOf(r.target), Use.Site(r.pattern)) }
+    }
+    return m
+}
+
+/** Прокси, через которые сейчас идёт трафик (для проверки при включении); у «Авто» — кандидаты в работе (до 16, как в Plan). */
+internal fun Settings.usedProxies(): List<Proxy> =
+    uses().keys.flatMap { id -> autoGroup(id)?.autoCandidates()?.take(16) ?: listOfNotNull(proxy(id)) }.distinctBy { it.id }
+
+/** На что ссылаются настройки — общий выход и правила, в любом режиме (чтобы не убрать молча то, что выбрано). */
+internal fun Settings.referencedIds(): Set<String> = buildSet {
     vpn?.let { add(it) }
     apps.forEach { (it.target as? Target.Via)?.let { t -> add(t.proxyId) } }
     sites.forEach { (it.target as? Target.Via)?.let { t -> add(t.proxyId) } }
+}
+
+/** «весь телефон», «Telegram, Claude», «сайт example.org»; больше трёх — «и ещё N». */
+internal fun MainActivity.useText(list: List<Use>): String {
+    val names = list.map {
+        when (it) {
+            Use.Phone -> "весь телефон"
+            is Use.App -> Apps.label(this, it.pkg)
+            is Use.Site -> "сайт ${it.pattern}"
+        }
+    }
+    return names.take(3).joinToString(", ") + if (names.size > 3) " и ещё ${names.size - 3}" else ""
 }
 
 /**
@@ -69,8 +106,8 @@ internal fun MainActivity.checkActive(onlyUnchecked: Boolean = false) {
     if (list.isEmpty()) return
     // После проверки — у групп с «Авто» лучший сервер в начало; VPN перечитает и сменит сервер на ходу, туннель
     // не пересобирается (кроме случая, когда сменился сам набор кандидатов).
-    checkProxies(list) {
-        val used = settings.assignedIds()
+    checkProxies(list, quiet = true) {
+        val used = settings.uses().keys
         var changed = false
         val groups = settings.groups.map { g ->
             if (!g.auto || g.autoId !in used) return@map g
@@ -128,6 +165,15 @@ internal fun MainActivity.homeView(): View {
     }
     val error = st.state == Status.State.ERROR
 
+    // Шапка закреплена над прокруткой (п. 10 отзыва 02.12): режим, кнопка и что сейчас — видны всегда.
+    pinned = vbox(10) {
+        addView(hbox(8) {
+            addView(modeButton(on), lp(0, dp(48), 1f))
+            addView(powerButton(on, pend, error), LinearLayout.LayoutParams(WRAP_CONTENT, dp(48)))
+        })
+        homeStatus(this, s, st, on, pend, error, badExit, mainExit, mainAuto)
+    }
+
     return page {
         Updater.pending(this@homeView)?.let { upd ->
             addView(row({ open(MainActivity.Tab.SETTINGS) }) {
@@ -137,55 +183,6 @@ internal fun MainActivity.homeView(): View {
             })
         }
 
-        // Верхняя строка, как у окна на ПК: название и «♡ Поддержать» (тонкая рамка, страница в браузере).
-        addView(hbox(8) {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(text(getString(R.string.app_name), 15f, C.MUTED, bold = true), lp(0, WRAP_CONTENT, 1f))
-            addView(hbox(6) {
-                gravity = Gravity.CENTER_VERTICAL
-                pad(11, 0, 13, 0)
-                minimumHeight = dp(36)
-                background = pressable(shape(0, 18, C.BORDER), 18)
-                contentDescription = "Поддержать проект"
-                addView(icon(R.drawable.ic_heart, 0xFFD77A8E.toInt(), 15))
-                addView(text("Поддержать", 13f, C.MUTED))
-                setOnClickListener { openLink(SUPPORT_URL) }
-            }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)))
-        })
-
-        // Шапка: режим и включение — как справа вверху на ПК.
-        addView(hbox(8) {
-            addView(modeButton(on), lp(0, dp(48), 1f))
-            addView(powerButton(on, pend, error), LinearLayout.LayoutParams(WRAP_CONTENT, dp(48)))
-        })
-
-        // Что будет после «Переключить» / что не так / через что идёт.
-        when {
-            pend -> addView(hbox(10) {
-                addView(vbox(2) {
-                    if (draftModeNow != s.mode) addView(text("${s.mode.title} → ${draftModeNow.title}", 13f, C.WARN, bold = true))
-                    if (draftVpnNow != s.vpn) addView(text("${s.exitTitle(s.vpn) ?: "нет выхода"} → ${s.exitTitle(draftVpnNow) ?: "нет выхода"}",
-                        13f, C.WARN, bold = true))
-                    addView(text(if (on) "Применится, когда нажмёте «Переключить»" else "Применится, когда нажмёте «Включить»",
-                        12f, C.MUTED))
-                }, lp(0, WRAP_CONTENT, 1f))
-                addView(plain("Отменить", C.MUTED) { cancelDraft() })
-            })
-            badExit != null -> addView(text(
-                if (s.mode.viaVpn) "$badExit не отвечает — приложения через него без интернета. Нажмите на другой прокси ниже и «Переключить»."
-                else "$badExit не отвечает — приложения через него без интернета. Выход приложения меняется в «Правилах».",
-                13f, C.WARN))
-            error -> addView(text(st.text, 13f, C.CHIP_TEXT))
-            on && s.mode.viaVpn && mainExit == null && mainAuto == null -> addView(text("Выход не выбран — пока всё идёт напрямую. Нажмите на прокси ниже.", 13f, C.WARN_SOFT))
-            on && s.mode == Mode.SELECTED && s.sites.isEmpty() && s.apps.none { it.target is Target.Via || it.target == Target.Block } ->
-                addView(text("Приложения не выбраны — пока всё идёт напрямую. Выберите их в «Правилах».", 13f, C.WARN_SOFT))
-            on && s.mode.viaVpn -> addView(text("Весь телефон через ${s.exitTitle(s.vpn)}" +
-                (mainAuto?.let { g -> autoNow[g.autoId]?.let { s.proxy(it)?.title }?.let { " (сейчас $it)" } } ?: "") +
-                if (s.mode == Mode.ALL) ", кроме исключений в «Правилах»" else "", 13f, C.MUTED))
-            on -> addView(text("Через VPN — только приложения и сайты из «Правил»", 13f, C.MUTED))
-            else -> addView(text("Выключено — всё идёт напрямую", 13f, C.MUTED))
-        }
-        if (on && !pend && !error && st.text.isNotEmpty()) addView(text(st.text, 12f, C.WARN_SOFT))
         // Пока «Постоянный VPN» выключен, Android может закрыть VPN сам — подсказать и дать дорогу к переключателю.
         if (on && AlwaysOn.known(this@homeView) == false) addView(row({ openVpnSettings() }) {
             background = pressable(shape(C.WARN_BG, 12, C.WARN_LINE), 12)
@@ -228,12 +225,46 @@ internal fun MainActivity.homeView(): View {
         addView(card { addView(listBox) })
         exitRows(listBox, on)
         addView(text(
-            if (draftModeNow.viaVpn) "Нажмите на прокси, чтобы выбрать выход, — применится кнопкой вверху. Долгое нажатие — проверить, " +
-                "изменить, одно приложение через него. Сами по себе прокси не проверяются: только кнопкой и при включении."
-            else "Выход каждого приложения — в «Правилах». Долгое нажатие на прокси — проверить, изменить, одно приложение " +
-                "через него. Сами по себе прокси не проверяются: только кнопкой и при включении.",
+            "Нажмите на прокси — он станет общим выходом (весь телефон в режимах «Всё через VPN…», приложения и сайты " +
+                "«Через VPN» — в «Правилах»), применится кнопкой вверху. Долгое нажатие — проверить, изменить, удалить, одно " +
+                "приложение через него. Сами по себе прокси не проверяются: только кнопкой и при включении.",
             12f, C.MUTED))
     }
+}
+
+
+/** Под кнопкой: что будет после «Переключить» / что не так / через что идёт. */
+private fun MainActivity.homeStatus(box: LinearLayout, s: Settings, st: Status.Info, on: Boolean, pend: Boolean, error: Boolean,
+                                    badExit: String?, mainExit: Proxy?, mainAuto: Group?) = with(box) {
+    // Что будет после «Переключить» / что не так / через что идёт.
+    when {
+        pend -> addView(hbox(10) {
+            addView(vbox(2) {
+                if (draftModeNow != s.mode) addView(text("${s.mode.title} → ${draftModeNow.title}", 13f, C.WARN, bold = true))
+                if (draftVpnNow != s.vpn) addView(text("${s.exitTitle(s.vpn) ?: "нет выхода"} → ${s.exitTitle(draftVpnNow) ?: "нет выхода"}",
+                    13f, C.WARN, bold = true))
+                addView(text(if (on) "Применится, когда нажмёте «Переключить»" else "Применится, когда нажмёте «Включить»",
+                    12f, C.MUTED))
+            }, lp(0, WRAP_CONTENT, 1f))
+            addView(plain("Отменить", C.MUTED) { cancelDraft() })
+        })
+        badExit != null -> addView(text(
+            if (s.mode.viaVpn) "$badExit не отвечает — приложения через него без интернета. Нажмите на другой прокси ниже и «Переключить»."
+            else "$badExit не отвечает — приложения через него без интернета. Выход приложения меняется в «Правилах».",
+            13f, C.WARN))
+        error -> addView(text(st.text, 13f, C.CHIP_TEXT))
+        on && s.mode.viaVpn && mainExit == null && mainAuto == null -> addView(text("Выход не выбран — пока всё идёт напрямую. Нажмите на прокси ниже.", 13f, C.WARN_SOFT))
+        on && s.mode == Mode.SELECTED && s.sites.isEmpty() && s.apps.none { it.target is Target.Via || it.target == Target.Block || it.target == Target.Vpn } ->
+            addView(text("Приложения не выбраны — пока всё идёт напрямую. Выберите их в «Правилах».", 13f, C.WARN_SOFT))
+        on && s.mode.viaVpn -> addView(text("Весь телефон через ${s.exitTitle(s.vpn)}" +
+            (mainAuto?.let { g -> autoNow[g.autoId]?.let { s.proxy(it)?.title }?.let { " (сейчас $it)" } } ?: "") +
+            if (s.mode == Mode.ALL) ", кроме исключений в «Правилах»" else "", 13f, C.MUTED))
+        on -> addView(text("Через VPN — только приложения и сайты из «Правил»", 13f, C.MUTED))
+        // Выключил не пользователь (VPN забрало другое приложение) — почему, до следующего включения.
+        st.text.isNotEmpty() -> addView(text(st.text, 13f, C.WARN))
+        else -> addView(text("Выключено — всё идёт напрямую", 13f, C.MUTED))
+    }
+    if (on && !pend && !error && st.text.isNotEmpty()) addView(text(st.text, 12f, C.WARN_SOFT))
 }
 
 /** Режим — выпадашка (название выбранного; список — с пояснениями, как меню режима на ПК). */
@@ -322,7 +353,7 @@ private fun MainActivity.powerButton(on: Boolean, pend: Boolean, error: Boolean)
 
 /** «Всё напрямую, кроме…»: какие приложения идут через VPN — кратко, правка в «Правилах». */
 private fun MainActivity.selectedAppsCard(): View = card {
-    val via = settings.apps.filter { it.target is Target.Via || it.target == Target.Block }
+    val via = settings.apps.filter { it.target is Target.Via || it.target == Target.Block || it.target == Target.Vpn }
     addView(row({ rulesSites = false; open(MainActivity.Tab.RULES) }) {
         addView(vbox(4) {
             addView(text("Через VPN — только эти", 12f, C.MUTED))
@@ -336,105 +367,143 @@ private fun MainActivity.selectedAppsCard(): View = card {
 }
 
 /**
- * Список: «Назначенные» (где-то выбраны), затем группы; над разделами подписки — её строка (срок, трафик,
- * обновить, настройки). Группы сворачиваются нажатием на заголовок (только вид; по умолчанию свёрнуты большие —
- * больше 10 прокси — и повторы разделов подписки); при поиске найденное показывается развёрнутым.
- * Не больше 200 строк прокси сразу.
+ * Список: «Часто используемые», «Назначенные» (через что идёт трафик в применённом режиме), затем группы; над
+ * разделами подписки — её строка (срок, трафик, обновить, настройки; нажатие — свернуть/развернуть все её разделы).
+ * Группы сворачиваются нажатием на заголовок (только вид; по умолчанию свёрнуты большие — больше 10 прокси — и
+ * повторы разделов подписки); при поиске найденное показывается развёрнутым. Не больше 200 строк прокси сразу.
+ * Строки запоминаются ([MainActivity.rowRefs]): ход проверки обновляет их на месте, экран не пересобирается.
  */
 private fun MainActivity.exitRows(box: LinearLayout, on: Boolean): Unit = with(box) {
     removeAllViews()
+    rowRefs.clear()
+    autoRefs.clear()
     val s = settings
     val q = homeQuery.trim().lowercase()
     val filtering = q.isNotEmpty() || homeFilter != 0
-    val assigned = s.assignedIds()
+    val uses = s.uses()
     fun shown(p: Proxy) = p.matches(q) && p.passes(homeFilter)
     var count = 0
     var found = 0
-    fun section(title: String, foldId: String, group: Group?, list: List<Proxy>, note: String = "", total: Int = list.size) {
+    fun section(title: String, foldId: String, group: Group?, list: List<Proxy>, note: String = "", total: Int = list.size,
+                check: (() -> Unit)? = null, body: (() -> Unit)? = null) {
         found += list.size
         if (count >= LIMIT) return
-        val folded = !filtering && Fold.folded(this@exitRows, foldId, group?.proxies?.size ?: list.size, group?.sameAs.orEmpty().isNotEmpty())
+        val folded = !filtering && Fold.folded(this@exitRows, foldId, group?.proxies?.size ?: total, group?.sameAs.orEmpty().isNotEmpty())
         if (childCount > 0) addView(divider())
-        addView(hbox(8) {
-            setBackgroundColor(C.SURFACE2)
-            pad(10, 4, 4, 4)
+        addView(hbox(4) {
+            pad(10, 2, 4, 2)
             minimumHeight = dp(44)
             gravity = Gravity.CENTER_VERTICAL
             background = pressable(ColorDrawable(C.SURFACE2), 0)
             contentDescription = "$title, $total, " + if (folded) "свёрнута" else "развёрнута"
             addView(icon(R.drawable.ic_chevron, C.MUTED, 16).apply { rotation = if (folded) 0f else 90f })
             addView(vbox(1) {
+                pad(4, 0, 0, 0)
                 addView(text("$title · $total", 13f, C.CHIP_TEXT, bold = true, lines = 1))
                 if (note.isNotEmpty()) addView(text(note, 11f, C.FAINT, lines = 1))
             }, lp(0, WRAP_CONTENT, 1f))
             setOnClickListener {
                 if (!filtering) { Fold.set(this@exitRows, foldId, !folded); exitRows(box, on) }
             }
-            if (group != null) addView(FrameLayout(context).apply {
-                contentDescription = "Группа «${group.name}»: действия"
-                background = pressable(ColorDrawable(0), 18)
+            // ↻ — проверить только этот раздел (п. 5 отзыва 02.12).
+            if (check != null) addView(headButton("Проверить «$title»") {
+                addView(icon(R.drawable.ic_refresh, C.MUTED, 16), FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+                setOnClickListener { check() }
+            }, LinearLayout.LayoutParams(dp(44), dp(40)))
+            if (group != null) addView(headButton("Группа «${group.name}»: действия") {
                 addView(text("⋯", 18f, C.MUTED).apply { gravity = Gravity.CENTER }, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
                 setOnClickListener { groupMenu(group) }
             }, LinearLayout.LayoutParams(dp(44), dp(40)))
         })
-        if (group != null && group.auto && group.autoId !in assigned && !filtering) {
-            addView(divider())
-            addView(autoRow(group, on))
-        }
+        // Свёрнута — только заголовок (и «Авто» группы тоже прячется — п. 7 отзыва 02.12).
         if (folded) return
+        body?.invoke()
+        if (group != null && group.auto && group.autoId !in uses && !filtering) {
+            addView(divider())
+            addView(autoRow(group, on, null))
+        }
         for (p in list) {
             if (count >= LIMIT) return
             addView(divider())
-            addView(exitRow(p, on))
+            addView(exitRow(p, on, uses[p.id]))
             count++
         }
     }
-    // Часто используемые — топ-3 выходов (кроме текущего) для режимов «Всё через VPN…».
-    if (!filtering && draftModeNow.viaVpn) {
-        val often = Usage.top(this@exitRows).filter { it != s.vpn && s.exitExists(it) }.take(3)
-        if (often.isNotEmpty()) {
-            section("Часто используемые", "often", null, emptyList(), "по нажатиям «Включить» и «Переключить» за 30 дней", total = often.size)
-            if (!Fold.folded(this@exitRows, "often", often.size, false)) often.forEach { id ->
+    // Часто используемые — топ-3 выходов за 30 дней: применённые кнопкой и выбранные для приложений и сайтов.
+    if (!filtering) {
+        // Без тех, что уже в «Назначенных», — один прокси не стоит на экране дважды.
+        val often = Usage.top(this@exitRows).filter { s.exitExists(it) && it !in uses }.take(3)
+        if (often.isNotEmpty()) section("Часто используемые", "often", null, emptyList(), total = often.size,
+            check = { checkIds(often) }) {
+            often.forEach { id ->
                 addView(divider())
                 val g = s.autoGroup(id)
-                addView(if (g != null) autoRow(g, on) else exitRow(s.proxy(id)!!, on))
+                addView(if (g != null) autoRow(g, on, uses[id], outside = true) else exitRow(s.proxy(id)!!, on, uses[id]))
             }
         }
     }
-    val top = s.proxies.filter { it.id in assigned && shown(it) }
-    val topAuto = if (filtering) emptyList() else s.groups.filter { it.auto && it.autoId in assigned }
+    val top = uses.keys.mapNotNull { s.proxy(it) }.filter { shown(it) }
+    val topAuto = if (filtering) emptyList() else uses.keys.mapNotNull { s.autoGroup(it) }
     if (top.isNotEmpty() || topAuto.isNotEmpty()) {
-        section("Назначенные", "assigned", null, top, total = top.size + topAuto.size)
-        if (!Fold.folded(this@exitRows, "assigned", top.size, false)) topAuto.forEach { g ->
-            addView(divider())
-            addView(autoRow(g, on))
+        section("Назначенные", "assigned", null, top, total = top.size + topAuto.size, check = { checkIds(uses.keys) }) {
+            topAuto.forEach { g ->
+                addView(divider())
+                addView(autoRow(g, on, uses[g.autoId], outside = true))
+            }
         }
     }
     val headed = HashSet<String>()
     for (g in s.groups) {
         if (g.sub.isNotEmpty() && headed.add(g.sub)) s.subs.firstOrNull { it.id == g.sub }?.let { sub ->
             if (childCount > 0) addView(divider())
-            addView(subRow(sub, on))
+            addView(subRow(sub) { exitRows(box, on) })
         }
-        val list = g.proxies.filter { it.id !in assigned && shown(it) }
+        val list = g.proxies.filter { it.id !in uses && shown(it) }
         if (list.isEmpty() && filtering) continue
-        section(g.name, g.id, g, list, if (g.sameAs.isNotEmpty()) "те же серверы, что «${g.sameAs}»" else "")
+        section(g.name, g.id, g, list, if (g.sameAs.isNotEmpty()) "те же серверы, что «${s.groups.firstOrNull { it.sub == g.sub && it.section == g.sameAs }?.name ?: g.sameAs}»" else "",
+            check = { checkProxies(g.proxies) })
     }
     // Подписка без групп (ещё не скачалась или ошибка) — её строка всё равно видна.
     for (sub in s.subs) if (sub.id !in headed) {
         if (childCount > 0) addView(divider())
-        addView(subRow(sub, on))
+        addView(subRow(sub) { exitRows(box, on) })
     }
     if (found == 0 && filtering) addView(text("Ничего не найдено", 14f, C.MUTED).apply { pad(14, 14) })
     if (found > count && filtering) addView(text("Показаны $count из $found — уточните поиск", 13f, C.MUTED).apply { pad(14, 14) })
 }
 
-/** Строка подписки: название, срок и трафик / ошибка, «Обновить», «Настройки». */
-private fun MainActivity.subRow(sub: Subscription, on: Boolean): View = hbox(6) {
-    setBackgroundColor(C.ACCENT_BG)
-    pad(14, 8, 4, 8)
+private fun MainActivity.headButton(desc: String, block: FrameLayout.() -> Unit): FrameLayout = FrameLayout(this).apply {
+    contentDescription = desc
+    background = pressable(ColorDrawable(0), 18)
+    block()
+}
+
+/** Проверить выходы по id: прокси — сами, «Авто» — его группу целиком. */
+internal fun MainActivity.checkIds(ids: Collection<String>) {
+    val s = settings
+    checkProxies(ids.flatMap { id -> s.autoGroup(id)?.proxies ?: listOfNotNull(s.proxy(id)) })
+}
+
+/**
+ * Строка подписки: название, срок и трафик / ошибка, «Обновить», «Настройки». Нажатие на строку — свернуть или
+ * развернуть все её разделы разом (п. 19 отзыва 02.12; на ПК — так же в боковой панели).
+ */
+private fun MainActivity.subRow(sub: Subscription, redraw: () -> Unit): View = hbox(6) {
+    val groups = settings.groups.filter { it.sub == sub.id }
+    val allFolded = groups.isNotEmpty() && groups.all { Fold.folded(this@subRow, it.id, it.proxies.size, it.sameAs.isNotEmpty()) }
+    pad(10, 8, 4, 8)
     gravity = Gravity.CENTER_VERTICAL
+    background = pressable(ColorDrawable(C.ACCENT_BG), 0)
+    if (groups.isNotEmpty()) {
+        addView(icon(R.drawable.ic_chevron, C.MUTED, 16).apply { rotation = if (allFolded) 0f else 90f })
+        contentDescription = "Подписка «${sub.title}», " + if (allFolded) "свёрнута" else "развёрнута"
+        setOnClickListener {
+            groups.forEach { Fold.set(this@subRow, it.id, !allFolded) }
+            redraw()
+        }
+    }
     addView(vbox(2) {
+        pad(4, 0, 0, 0)
         addView(text("Подписка «${sub.title}»", 14f, C.TEXT, bold = true, lines = 1))
         val busy = sub.id in subsUpdating
         val line = when {
@@ -513,40 +582,60 @@ internal fun MainActivity.updateDueSubs() {
 
 private const val LIMIT = 200
 
-private fun MainActivity.exitRow(p: Proxy, on: Boolean): View {
+/** Ссылки на строку прокси на экране: ход проверки меняет точку и строку проверки на месте. */
+internal class RowRef(val dot: View, val line: TextView)
+
+/** Цвет точки прокси: проверяется / не проверялся / отвечает / нет. */
+private fun MainActivity.dotColor(p: Proxy): Int = when {
+    p.id in checking -> C.MUTED
+    p.check == null -> C.GREY_DOT
+    p.check.ok -> C.ACCENT
+    else -> C.BAD
+}
+
+/** Строка под названием: проверка (общий выход — с пометкой). */
+private fun MainActivity.rowLine(p: Proxy, general: Boolean): String =
+    if (p.gone) "нет в подписке — выберите другой" else (if (general) "общий выход · " else "") + checkLine(p)
+
+/**
+ * Где используется выход (п. 2 отзыва 02.12, «чтобы чётко понимать, откуда ты ходишь в интернет»): VPN включён —
+ * зелёная полоса слева и «● через него: …» зелёным; выключен — «назначен: …» серым.
+ */
+private fun MainActivity.useLine(use: List<Use>, live: Boolean): TextView =
+    text((if (live) "● через него: " else "назначен: ") + useText(use), 12f, if (live) C.ACCENT else C.MUTED, bold = live, lines = 1)
+
+private fun MainActivity.activeBar(live: Boolean): View = View(this).apply {
+    setBackgroundColor(if (live) C.ACCENT else 0)
+    layoutParams = LinearLayout.LayoutParams(dp(3), MATCH_PARENT)
+}
+
+private fun MainActivity.exitRow(p: Proxy, on: Boolean, use: List<Use>?): View {
     val s = settings
-    val viaVpn = draftModeNow.viaVpn
-    val isExit = viaVpn && s.mode.viaVpn && s.vpn == p.id
-    val isNext = viaVpn && hasDraft() && draftVpnNow == p.id && s.vpn != p.id
-    return hbox(4) {
-        setBackgroundColor(when {
-            isNext -> 0xFF2A2213.toInt()
-            isExit && on -> 0xFF12211A.toInt()
-            else -> 0
-        })
-        pad(14, 4, 4, 4)
+    val live = on && use != null
+    val general = use == null && s.vpn == p.id
+    val isNext = hasDraft() && draftVpnNow == p.id && s.vpn != p.id
+    return hbox(0) {
+        setBackgroundColor(if (isNext) 0xFF2A2213.toInt() else 0)
+        addView(activeBar(live))
         addView(hbox(12) {
+            pad(11, 4, 0, 4)
             minimumHeight = dp(52)
             background = pressable(ColorDrawable(0), 0)
-            addView(dot(when {
-                p.id in checking -> C.MUTED
-                p.check == null -> C.GREY_DOT
-                p.check.ok -> C.ACCENT
-                else -> C.BAD
-            }))
+            val dot = dot(dotColor(p))
+            addView(dot)
+            val line = text(rowLine(p, general), 12f, if (p.gone || p.check?.ok == false) C.WARN else C.MUTED, mono = true, lines = 1)
             addView(vbox(3) {
                 addView(hbox(6) {
                     addView(text(p.title, 15f, bold = true, lines = 1))
                     addView(pill(p.kind.typeName))
-                    if (isExit) addView(pill("выход", C.OK_TEXT, C.OK_BG))
-                    if (isNext) addView(pill("будет", C.WARN, C.WARN_BG))
                     if (!p.udp) addView(pill("без UDP", C.WARN, C.WARN_BG))
                 })
-                addView(text(if (p.gone) "нет в подписке — выберите другой" else checkLine(p), 12f,
-                    if (p.gone || p.check?.ok == false) C.WARN else C.MUTED, mono = true, lines = 1))
+                addView(line)
+                if (use != null) addView(useLine(use, live))
             }, lp(0, WRAP_CONTENT, 1f))
-            contentDescription = "${p.title}, ${checkLine(p)}"
-            setOnClickListener { pickExit(p, on) }
+            rowRefs.getOrPut(p.id) { mutableListOf() } += RowRef(dot, line)
+            contentDescription = "${p.title}, ${checkLine(p)}" + (use?.let { ", " + (if (live) "через него: " else "назначен: ") + useText(it) } ?: "")
+            setOnClickListener { pickExit(p) }
             setOnLongClickListener { useSheet(p); true }
         }, lp(0, WRAP_CONTENT, 1f))
         addView(FrameLayout(context).apply {
@@ -554,20 +643,36 @@ private fun MainActivity.exitRow(p: Proxy, on: Boolean): View {
             background = pressable(ColorDrawable(0), 22)
             addView(icon(R.drawable.ic_refresh, C.MUTED, 18), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
             setOnClickListener { checkProxies(listOf(p)) }
-        }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { gravity = Gravity.CENTER_VERTICAL; marginEnd = dp(4) })
+    }
+}
+
+/** Ход проверки — на месте: точки и строки проверки у видимых строк, без пересборки экрана. */
+internal fun MainActivity.refreshRows() {
+    if (tab != MainActivity.Tab.HOME || form != null) return
+    val s = settings
+    val used = s.uses()
+    for ((id, refs) in rowRefs) {
+        val p = s.proxy(id) ?: continue
+        val general = s.vpn == id && id !in used
+        for (r in refs) {
+            ((r.dot.background) as? android.graphics.drawable.GradientDrawable)?.setColor(dotColor(p))
+            r.line.text = rowLine(p, general)
+            r.line.setTextColor(if (p.gone || p.check?.ok == false) C.WARN else C.MUTED)
+        }
+    }
+    for ((gid, lines) in autoRefs) s.groups.firstOrNull { it.id == gid }?.let { g ->
+        val general = s.vpn == g.autoId && g.autoId !in used
+        lines.forEach { (line, outside) -> line.text = autoStatus(g, general, outside) }
     }
 }
 
 /**
- * Нажатие на прокси: в режимах «Всё через VPN…» — только отметить «будет»; применяет кнопка («Переключить» /
- * «Включить»). В «Всё напрямую, кроме…» выхода нет — выходы приложений задаются в «Правилах».
+ * Нажатие на прокси — отметить его общим выходом (в любом режиме: весь телефон в «Всё через VPN…», приложения и
+ * сайты «Через VPN»); применяет только кнопка («Переключить» / «Включить»).
  */
-private fun MainActivity.pickExit(p: Proxy, on: Boolean) {
+private fun MainActivity.pickExit(p: Proxy) {
     if (p.gone) { toast("Этого сервера больше нет в подписке"); return }
-    if (!draftModeNow.viaVpn) {
-        toast("В режиме «${Mode.SELECTED.title}» выход у каждого приложения — в «Правилах»")
-        return
-    }
     draftVpn = if (p.id == settings.vpn) null else p.id
     render()
 }
@@ -622,48 +727,62 @@ private fun MainActivity.subGroupMenu(g: Group) {
         }.show()
 }
 
-/** «Авто — лучший из группы»: сейчас (у службы) / лучший по последней проверке. Выбор — как прокси: до кнопки. */
-private fun MainActivity.autoRow(g: Group, on: Boolean): View {
+/**
+ * Название «Авто» вне своей группы: по имени группы; если в нём уже есть «Авто» (так называют разделы подписки) —
+ * без повтора. Имя группы можно сменить: «⋯» → «Переименовать» (обновление подписки его не трогает).
+ */
+private fun autoTitle(g: Group): String = if (g.name.contains("авто", ignoreCase = true)) g.name else "Авто — ${g.name}"
+
+/** Строка под «Авто»: [общий выход ·] [подписка, если вне группы ·] сейчас … */
+private fun MainActivity.autoStatus(g: Group, general: Boolean, outside: Boolean): String {
+    val from = if (outside && g.sub.isNotEmpty()) settings.subs.firstOrNull { it.id == g.sub }?.title?.takeIf { it.isNotEmpty() } else null
+    return listOfNotNull(if (general) "общий выход" else null, from, autoLine(g)).joinToString(" · ")
+}
+
+/** «сейчас Германия-3 · 120 мс» / «проверка группы…». */
+private fun MainActivity.autoLine(g: Group): String {
     val s = settings
-    val viaVpn = draftModeNow.viaVpn
-    val isExit = viaVpn && s.mode.viaVpn && s.vpn == g.autoId
-    val isNext = viaVpn && hasDraft() && draftVpnNow == g.autoId && s.vpn != g.autoId
     val nowId = autoNow[g.autoId] ?: g.autoCandidates().firstOrNull()?.id
     val now = s.proxy(nowId)
-    val line = when {
+    return when {
         g.proxies.any { it.id in checking } -> "проверка группы…"
         now == null -> "в группе нет серверов"
         now.check?.ok == true -> "сейчас ${now.title} · ${now.check.ms} мс"
         else -> "сейчас ${now.title} · проверится при включении"
     }
-    return hbox(12) {
-        setBackgroundColor(when {
-            isNext -> 0xFF2A2213.toInt()
-            isExit && on -> 0xFF12211A.toInt()
-            else -> 0
-        })
-        pad(14, 6, 14, 6)
-        minimumHeight = dp(52)
-        background = pressable(ColorDrawable(when {
-            isNext -> 0xFF2A2213.toInt()
-            isExit && on -> 0xFF12211A.toInt()
-            else -> 0
-        }), 0)
-        addView(icon(R.drawable.ic_refresh, C.ACCENT, 16))
-        addView(vbox(3) {
-            addView(hbox(6) {
-                addView(text("Авто — лучший из группы", 15f, bold = true, lines = 1))
-                if (isExit) addView(pill("выход", C.OK_TEXT, C.OK_BG))
-                if (isNext) addView(pill("будет", C.WARN, C.WARN_BG))
-            })
-            addView(text(line, 12f, C.MUTED, lines = 1))
+}
+
+/**
+ * «Авто — лучший из группы»: сейчас (у службы) / лучший по последней проверке. Выбор — как прокси: до кнопки.
+ * Вне своей группы («Назначенные», «Часто используемые») — с именем группы, иначе непонятно, откуда (п. 18).
+ */
+private fun MainActivity.autoRow(g: Group, on: Boolean, use: List<Use>?, outside: Boolean = false): View {
+    val s = settings
+    val live = on && use != null
+    val general = use == null && s.vpn == g.autoId
+    val isNext = hasDraft() && draftVpnNow == g.autoId && s.vpn != g.autoId
+    val title = if (outside) autoTitle(g) else "Авто — лучший из группы"
+    val line = text(autoStatus(g, general, outside), 12f, C.MUTED, lines = 1)
+    autoRefs.getOrPut(g.id) { mutableListOf() } += line to outside
+    return hbox(0) {
+        setBackgroundColor(if (isNext) 0xFF2A2213.toInt() else 0)
+        addView(activeBar(live))
+        addView(hbox(12) {
+            pad(11, 6, 14, 6)
+            minimumHeight = dp(52)
+            background = pressable(ColorDrawable(0), 0)
+            addView(icon(R.drawable.ic_refresh, C.ACCENT, 16))
+            addView(vbox(3) {
+                addView(text(title, 15f, bold = true, lines = 1))
+                addView(line)
+                if (use != null) addView(useLine(use, live))
+            }, lp(0, WRAP_CONTENT, 1f))
+            contentDescription = "Авто — лучший из группы «${g.name}», ${line.text}"
+            setOnClickListener {
+                draftVpn = if (g.autoId == settings.vpn) null else g.autoId
+                render()
+            }
         }, lp(0, WRAP_CONTENT, 1f))
-        contentDescription = "Авто — лучший из группы «${g.name}», $line"
-        setOnClickListener {
-            if (!draftModeNow.viaVpn) { toast("В режиме «${Mode.SELECTED.title}» выход у каждого приложения — в «Правилах»"); return@setOnClickListener }
-            draftVpn = if (g.autoId == settings.vpn) null else g.autoId
-            render()
-        }
     }
 }
 
@@ -674,7 +793,7 @@ private fun MainActivity.toggleAuto(g: Group) {
         render()
         return
     }
-    val used = g.autoId in settings.assignedIds()
+    val used = g.autoId in settings.referencedIds()
     fun off() {
         val s = settings.withoutProxy(g.autoId)
         save(s.copy(groups = s.groups.map { if (it.id == g.id) it.copy(auto = false) else it }))

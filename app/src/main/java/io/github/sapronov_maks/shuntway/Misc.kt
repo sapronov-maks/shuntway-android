@@ -157,6 +157,11 @@ object Usage {
         prefs(ctx).edit().putString("marks", marks.joinToString("\n") { "${it.first} ${it.second}" }).apply()
     }
 
+    /** Выход, выбранный для приложения или сайта, — тоже отметка (решение пользователя 02.12). */
+    fun addTarget(ctx: Context, t: Target) {
+        if (t is Target.Via) add(ctx, t.proxyId)
+    }
+
     /** Id выходов по убыванию частоты (за 30 дней); при равенстве — недавний выше. */
     fun top(ctx: Context): List<String> {
         val now = System.currentTimeMillis()
@@ -178,4 +183,17 @@ object AlwaysOn {
     fun lockdown(ctx: Context): Boolean = prefs(ctx).getBoolean("lockdown", false)
     fun set(ctx: Context, on: Boolean, lockdown: Boolean) =
         prefs(ctx).edit().putBoolean("always_on", on).putBoolean("lockdown", lockdown).apply()
+}
+
+/** Приложения, которым недавно меняли правило, — первыми при нажатии на поиск в «Правилах» (п. 12 отзыва 02.12). */
+object RecentRules {
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("recent_rules", Context.MODE_PRIVATE)
+
+    fun add(ctx: Context, pkg: String) {
+        val list = (listOf(pkg) + top(ctx, 20).filter { it != pkg }).take(20)
+        prefs(ctx).edit().putString("pkgs", list.joinToString("\n")).apply()
+    }
+
+    fun top(ctx: Context, n: Int): List<String> =
+        prefs(ctx).getString("pkgs", "").orEmpty().lines().filter { it.isNotEmpty() }.take(n)
 }

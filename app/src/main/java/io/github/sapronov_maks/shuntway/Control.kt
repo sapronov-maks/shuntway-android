@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
 import android.os.Parcel
-import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -63,5 +62,20 @@ class Control(private val ctx: Context, private val onChange: () -> Unit) : Serv
         call(TunnelService.CODE_WATCH, if (on) 1 else 0)
     }
 
-    fun drain(): JSONArray = call(TunnelService.CODE_DRAIN)?.let { runCatching { JSONArray(it) }.getOrNull() } ?: JSONArray()
+    /** Строки журнала соединений после номера [after]: {"top": последний номер, "rows": [...]}. */
+    fun drain(after: Long): JSONObject? {
+        val b = binder ?: return null
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeLong(after)
+            b.transact(TunnelService.CODE_DRAIN, data, reply, 0)
+            reply.readString()?.let { runCatching { JSONObject(it) }.getOrNull() }
+        } catch (e: Exception) {
+            null
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
 }

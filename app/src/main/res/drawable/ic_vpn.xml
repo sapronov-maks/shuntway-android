@@ -1,9 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Значок в шторке: тот же знак, что у приложения, одним цветом. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M12,2L4,5v6c0,5.55 3.84,10.74 8,12 4.16,-1.26 8,-6.45 8,-12V5L12,2zM12,11.99h6c-0.53,4.12 -3.28,7.79 -6,8.94V12H6V6.3l6,-2.25v7.94z" />
+    android:viewportWidth="184"
+    android:viewportHeight="184">
+    <group android:translateX="-36" android:translateY="-36">
+            <path android:strokeColor="#FFFFFFFF" android:strokeWidth="18" android:strokeLineJoin="round"
+                android:pathData="M89,128L128,128L172,84M128,128L172,172" />
+            <path android:strokeColor="#FFFFFFFF" android:strokeWidth="18"
+                android:pathData="M55,128a17,17 0,1 0,34 0a17,17 0,1 0,-34 0M167,72a17,17 0,1 0,34 0a17,17 0,1 0,-34 0M167,184a17,17 0,1 0,34 0a17,17 0,1 0,-34 0" />
+    </group>
 </vector>

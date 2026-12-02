@@ -27,6 +27,9 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
     var client = sub?.client ?: "happ"
     var every = sub?.every ?: Every()
     val off = (sub?.off ?: emptyList()).toMutableSet()
+    // «Авто» по разделам (п. 6 отзыва 02.12; на ПК — «Выход «Авто» во всех разделах» и переключатель у раздела).
+    val subGroups = settings.groups.filter { sub != null && it.sub == sub.id }
+    val autoOn = subGroups.filter { it.auto }.map { it.section }.toMutableSet()
     val url = field(sub?.url.orEmpty(), "https://…", mono = true).apply {
         isSingleLine = false
         minLines = 2
@@ -43,9 +46,14 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
 
     fun fill() {
         body.removeAllViews()
+        if (sub == null) body.addView(addTabs(2))
         body.addView(labeled("Ссылка подписки", url.detached()))
         body.addView(text("Ссылка — секрет: по ней любой получит ваши серверы. Хранится только в настройках приложения.",
             12f, C.MUTED))
+        // Какие форматы понимает (п. 25 отзыва 02.12).
+        body.addView(text("Понимает: готовые настройки серверов для Xray (так отдают Happ и INCY) и списки ссылок vless://, " +
+            "socks5://, http:// — текстом или в base64. Не понимает: vmess, trojan, shadowsocks, hysteria, зашифрованные " +
+            "ссылки happ://, форматы Clash и sing-box.", 12f, C.MUTED))
 
         body.addView(vbox(8) {
             addView(text("Представляться как", 12f, C.MUTED))
@@ -82,11 +90,32 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
         if (sections.isNotEmpty()) body.addView(vbox(8) {
             addView(text("Какие разделы брать (каждый — своя группа)", 12f, C.MUTED))
             sections.forEach { name ->
-                addView(checkRow(name, if (name in off) "не берётся" else "берётся", name !in off) {
+                val shown = subGroups.firstOrNull { it.section == name }?.name ?: name
+                addView(checkRow(shown, (if (name in off) "не берётся" else "берётся") + if (shown != name) " · раздел «$name»" else "", name !in off) {
                     if (name in off) off -= name else off += name
                     fill()
                 })
             }
+        })
+        val taken = subGroups.map { it.section }.distinct()
+        if (taken.isNotEmpty()) body.addView(vbox(8) {
+            addView(text("«Авто» — лучший сервер раздела", 12f, C.MUTED))
+            val all = taken.all { it in autoOn }
+            addView(checkRow("Во всех разделах", if (all) "у каждого раздела есть «Авто»" else "включить «Авто» у всех разделов сразу", all, warnOn = false) {
+                if (all) autoOn.clear() else autoOn += taken
+                fill()
+            })
+            taken.forEach { name ->
+                // Переименованный раздел — под своим именем, исходное — в подписи.
+                val shown = subGroups.firstOrNull { it.section == name }?.name ?: name
+                val note = (if (name in autoOn) "есть «Авто»" else "без «Авто»") + if (shown != name) " · раздел «$name»" else ""
+                addView(checkRow(shown, note, name in autoOn, warnOn = false) {
+                    if (name in autoOn) autoOn -= name else autoOn += name
+                    fill()
+                })
+            }
+            addView(text("«Авто» сам выбирает сервер раздела по последней проверке, при сбое переходит на следующий. В фоне " +
+                "ничего не проверяется. Выключенное «Авто», выбранное в правилах, станет «по умолчанию».", 12f, C.MUTED))
         })
         if (sub != null && sub.info.title.isNotEmpty()) body.addView(vbox(4) {
             background = shape(C.SURFACE, 12, C.BORDER)
@@ -137,9 +166,13 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
                 val s = build() ?: return@primary
                 val offChanged = sub != null && s.off.toSet() != sub.off.toSet()
                 var next = settings.copy(subs = if (sub == null) settings.subs + s else settings.subs.map { if (it.id == s.id) s else it })
+                // «Авто» разделов: выключенное — убрать из правил и общего выхода (станут «по умолчанию»).
+                val autoChanged = subGroups.any { it.auto != (it.section in autoOn) }
+                subGroups.filter { it.auto && it.section !in autoOn }.forEach { g -> next = next.withoutProxy(g.autoId) }
+                next = next.copy(groups = next.groups.map { g -> if (g.sub == s.id && subGroups.any { it.id == g.id }) g.copy(auto = g.section in autoOn) else g })
                 // Снятые галочки — разделы уходят сразу (как «Не брать этот раздел»); отмеченные вернутся при обновлении.
                 if (offChanged) next.groups.filter { it.sub == s.id && it.section in s.off }.forEach { g -> next = next.withoutGroup(g) }
-                save(next, reload = offChanged)
+                save(next, reload = offChanged || autoChanged)
                 form = null
                 render()
                 updateSub(s.id, manual = true)
