@@ -451,7 +451,9 @@ internal fun MainActivity.settingsView(): View = page {
         addView(row(null) {
             addView(vbox(2) {
                 addView(text("Версия ${BuildConfig.VERSION_NAME}", 15f))
-                addView(text(updateStatus ?: lastCheckText(), 12f, C.MUTED))
+                // Найденная версия и так видна строкой ниже (зелёным, с «Обновить») — здесь не повторять.
+                val status = updateStatus?.takeUnless { upd != null && it.startsWith("Доступна версия") }
+                addView(text(status ?: lastCheckText(), 12f, C.MUTED))
             }, lp(0, WRAP_CONTENT, 1f))
             addView(plain("Проверить") {
                 updateStatus = "Проверка…"
