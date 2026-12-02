@@ -58,8 +58,13 @@ class Plan private constructor(
     class Exit(val type: Int, val address: String, val port: Int, val user: String, val pass: String, val label: String,
                val proxyId: String = "")
 
-    /** «Авто»: строка таблицы [exit] — группа [idx] C с кандидатами [cands] (строки таблицы, лучший первым). */
-    class Auto(val exit: Int, val idx: Int, val cands: IntArray, val autoId: String)
+    /**
+     * «Авто»: строка таблицы [exit] — группа [idx] C с кандидатами [cands] (строки таблицы, лучший первым).
+     * failover — уход с упавшего сервера с контрольной проверкой: у «Авто» всегда, кроме экономии батареи — при ней
+     * «Авто» замирает на текущем сервере (решение пользователя 02.12).
+     */
+    class Auto(val exit: Int, val idx: Int, val cands: IntArray, val autoId: String, val failover: Boolean,
+               val decided: Long = 0)
 
     companion object {
         const val BLOCK = -1
@@ -108,16 +113,16 @@ class Plan private constructor(
             fun autoOf(g: Group): Int = ids.getOrPut(g.autoId) {
                 if (autos.size >= 8) return BLOCK.also { warnings += "Слишком много «Авто» (больше 8)" }
                 val chosen = g.autoCandidates().take(16)
-                if (chosen.isEmpty()) return BLOCK.also { warnings += "«Авто — ${g.name}»: в группе нет серверов" }
+                if (chosen.isEmpty()) return BLOCK.also { warnings += "«${g.autoTitle}»: в группе нет серверов" }
                 // Места в таблице — на новых кандидатов и строку «Авто» разом, иначе не добавлять никого.
                 val fresh = chosen.count { it.id !in ids }
                 if (exits.size + fresh + 1 > MAX) return BLOCK.also { warnings += "Слишком много разных выходов (больше $MAX)" }
                 val chosenIds = chosen.map { it.id }.toSet()
                 g.proxies.filter { it.id in chosenIds }.forEach { exitOf(it) }
                 val cands = chosen.mapNotNull { ids[it.id] }.filter { it != BLOCK }.distinct()
-                if (cands.isEmpty()) return BLOCK.also { warnings += "«Авто — ${g.name}»: в группе нет серверов" }
-                exits += Exit(Native.EXIT_AUTO, "", autos.size, "", "", "Авто — ${g.name}", g.autoId)
-                autos += Auto(exits.size - 1, autos.size, cands.toIntArray(), g.autoId)
+                if (cands.isEmpty()) return BLOCK.also { warnings += "«${g.autoTitle}»: в группе нет серверов" }
+                exits += Exit(Native.EXIT_AUTO, "", autos.size, "", "", g.autoTitle, g.autoId)
+                autos += Auto(exits.size - 1, autos.size, cands.toIntArray(), g.autoId, !s.ecoOn, g.autoDecided)
                 exits.size - 1
             }
 

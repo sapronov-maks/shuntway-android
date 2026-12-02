@@ -56,6 +56,7 @@ static pthread_mutex_t mutex;
 static pthread_key_t current_jni_env;
 static jclass native_class;
 static jmethodID route_method;
+static jmethodID suspect_method;
 
 static jboolean native_start (JNIEnv *env, jclass klass, jstring config,
                               jint fd);
@@ -78,6 +79,11 @@ static jint native_auto_current (JNIEnv *env, jclass klass, jint idx);
 static jboolean native_reorder_auto (JNIEnv *env, jclass klass, jint idx,
                                      jintArray ids);
 static jboolean native_auto_down (JNIEnv *env, jclass klass, jint idx);
+static void native_auto_failover (JNIEnv *env, jclass klass, jint idx,
+                                  jboolean on);
+static void native_set_eco (JNIEnv *env, jclass klass, jboolean on);
+static void native_auto_verdict (JNIEnv *env, jclass klass, jint idx, jint id,
+                                 jboolean dead);
 static void ready_cb (int ok);
 
 static JNINativeMethod native_methods[] = {
@@ -98,6 +104,9 @@ static JNINativeMethod native_methods[] = {
     { "autoCurrent", "(I)I", (void *)native_auto_current },
     { "reorderAuto", "(I[I)Z", (void *)native_reorder_auto },
     { "autoDown", "(I)Z", (void *)native_auto_down },
+    { "autoFailover", "(IZ)V", (void *)native_auto_failover },
+    { "autoVerdict", "(IIZ)V", (void *)native_auto_verdict },
+    { "setEco", "(Z)V", (void *)native_set_eco },
 };
 
 static void
@@ -192,6 +201,20 @@ out:
     return id;
 }
 
+/* Из потока «sw-event»: у «Авто» подозрение на сервер. */
+static void
+suspect_cb (int idx, int id)
+{
+    JNIEnv *env = thread_env ();
+
+    if (!env)
+        return;
+    (*env)->CallStaticVoidMethod (env, native_class, suspect_method, (jint)idx,
+                                  (jint)id);
+    if ((*env)->ExceptionCheck (env))
+        (*env)->ExceptionClear (env);
+}
+
 jint
 JNI_OnLoad (JavaVM *vm, void *reserved)
 {
@@ -216,15 +239,17 @@ JNI_OnLoad (JavaVM *vm, void *reserved)
 
     route_method =
         (*env)->GetStaticMethodID (env, klass, "route", "(I[BI[BILjava/lang/String;I)I");
+    suspect_method = (*env)->GetStaticMethodID (env, klass, "suspect", "(II)V");
     native_class = (*env)->NewGlobalRef (env, klass);
     (*env)->DeleteLocalRef (env, klass);
-    if (!route_method || !native_class)
+    if (!route_method || !suspect_method || !native_class)
         return JNI_ERR;
 
     pthread_key_create (&current_jni_env, detach_current_thread);
     pthread_mutex_init (&mutex, NULL);
     sw_exits_set_route_func (route_cb);
     sw_exits_set_ready_func (ready_cb);
+    sw_exits_set_suspect_func (suspect_cb);
 
     return JNI_VERSION_1_6;
 }
@@ -562,6 +587,28 @@ static jint
 native_auto_current (JNIEnv *env, jclass klass, jint idx)
 {
     return sw_exits_auto_current (idx);
+}
+
+/* shuntway: переход «Авто» при сбое (с контрольной проверкой) — вкл/выкл. */
+static void
+native_auto_failover (JNIEnv *env, jclass klass, jint idx, jboolean on)
+{
+    sw_exits_auto_failover (idx, on == JNI_TRUE);
+}
+
+/* shuntway: экономия батареи — неудачи не считаются. */
+static void
+native_set_eco (JNIEnv *env, jclass klass, jboolean on)
+{
+    sw_exits_set_eco (on == JNI_TRUE);
+}
+
+/* shuntway: итог контрольной проверки сервера «Авто». */
+static void
+native_auto_verdict (JNIEnv *env, jclass klass, jint idx, jint id,
+                     jboolean dead)
+{
+    sw_exits_auto_verdict (idx, id, dead == JNI_TRUE);
 }
 
 #endif /* ANDROID */

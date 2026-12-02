@@ -28,6 +28,31 @@ object Status {
         }
     }
 
+    private fun wantFile(ctx: Context) = File(ctx.filesDir, "want_on")
+
+    /**
+     * VPN включил пользователь и не выключал (не выключил он сам и не забрало другое приложение) — после обновления
+     * приложения включить снова. Отдельно от состояния: то окно после установки перезаписывает раньше, чем успевает
+     * приёмник.
+     */
+    fun want(ctx: Context, on: Boolean) {
+        runCatching { if (on) wantFile(ctx).writeText("1") else wantFile(ctx).delete() }
+    }
+
+    /** Включать ли VPN после обновления. Отметки ещё нет (обновление с версии без неё) — по файлу состояния. */
+    fun wanted(ctx: Context): Boolean = if (wantFile(ctx).exists()) true else
+        runCatching { JSONObject(file(ctx).readText()).getString("state") == State.ON.name }.getOrDefault(false) &&
+            !File(ctx.filesDir, "want_known").exists()
+
+    /** Отметка ведётся (с этой версии): нет файла want_on — значит, выключено. */
+    fun wantKnown(ctx: Context) {
+        runCatching { File(ctx.filesDir, "want_known").let { if (!it.exists()) it.writeText("1") } }
+    }
+
+    /** Под кнопкой, когда служба VPN погибла сама (её закрыл Android), а пользователь VPN не выключал. */
+    const val DOWN = "VPN выключился сам: Android закрыл его. Нажмите «Включить»"
+    const val DOWN_LOG = "VPN остановлен системой (служба закрыта Android)"
+
     fun read(ctx: Context): Info {
         var pid = 0
         val info = runCatching {
@@ -36,11 +61,13 @@ object Status {
             Info(State.valueOf(o.getString("state")), o.optString("text"))
         }.getOrDefault(Info(State.OFF, ""))
         // Служба VPN убита системой (нехватка памяти, «оптимизация батареи» HyperOS) — файл остался «ON»,
-        // а VPN уже нет. Показываем правду и пишем в журнал, чтобы было видно, что выключил не пользователь.
+        // а VPN уже нет. Показываем правду (под кнопкой — почему, если VPN не выключали) и пишем в журнал, чтобы
+        // было видно, что выключил не пользователь.
         if (info.state == State.ON && !vpnAlive(ctx, pid)) {
-            write(ctx, State.OFF, "")
-            Journal.add(ctx, true, "VPN остановлен системой (служба закрыта Android)")
-            return Info(State.OFF, "")
+            val text = if (wanted(ctx)) DOWN else ""
+            write(ctx, State.OFF, text)
+            Journal.add(ctx, true, DOWN_LOG)
+            return Info(State.OFF, text)
         }
         return info
     }

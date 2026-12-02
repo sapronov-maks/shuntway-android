@@ -33,6 +33,37 @@ object Checker {
         failed()
     }
 
+    /**
+     * Лёгкая проверка (как на ПК для «Авто»): только подключиться к серверу и замерить время — без запроса через него.
+     * В разы дешевле полной по батарее и трафику; сервер, который принимает подключение, но не пускает в интернет,
+     * считается живым (от такого спасает переход при сбое). IP и страна — от прошлой полной проверки.
+     */
+    /**
+     * Можно ли проверить лёгкой: сервер слушает TCP. Hysteria, KCP и QUIC — UDP: подключение по TCP ничего не скажет,
+     * такие проверяются полной.
+     */
+    fun lightable(p: Proxy): Boolean {
+        val k = p.kind as? ProxyKind.XrayRaw ?: return true
+        if (k.protocol.startsWith("hysteria")) return false
+        val net = runCatching { org.json.JSONObject(k.outbound).optJSONObject("streamSettings")?.optString("network") }.getOrNull()
+        return net != "kcp" && net != "quic"
+    }
+
+    fun light(p: Proxy): Check {
+        val k = p.kind
+        if (k.address.isEmpty() || k.port <= 0) return failed()
+        return try {
+            java.net.Socket().use { s ->
+                val t0 = System.nanoTime()
+                s.connect(java.net.InetSocketAddress(k.address, k.port), 5000)
+                val ms = ((System.nanoTime() - t0) / 1_000_000).toInt().coerceAtLeast(1)
+                Check(true, ms, p.check?.ip.orEmpty(), p.check?.country.orEmpty(), now())
+            }
+        } catch (e: Exception) {
+            failed()
+        }
+    }
+
     fun now(): String = SimpleDateFormat("HH:mm", Locale.ROOT).format(Date())
 
     fun failed() = Check(false, 0, "", "", now())
@@ -69,12 +100,40 @@ object Checker {
         }
     }
 
-    private fun httpConnect(inp: InputStream, out: OutputStream, s: ProxyServer) {
+    /**
+     * Контрольная проверка «Авто» (сервер жив или виноваты сайты): через прокси — к двум надёжным адресам по очереди,
+     * хватит ответа одного. Ответ — любой ответ HTTP по TLS: значит, сервер пускает в интернет.
+     */
+    fun alive(s: ProxyServer, http: Boolean): Boolean =
+        CONTROL.any { (host, path) -> runCatching { reach(s, http, host, path) }.getOrDefault(false) }
+
+    private val CONTROL = listOf(HOST to "/cdn-cgi/trace", "www.gstatic.com" to "/generate_204")
+
+    private fun reach(s: ProxyServer, http: Boolean, host: String, path: String): Boolean {
+        Socket().use { sock ->
+            sock.soTimeout = TIMEOUT
+            sock.connect(InetSocketAddress(s.address, s.port), TIMEOUT)
+            val inp = sock.getInputStream()
+            val out = sock.getOutputStream()
+            if (http) httpConnect(inp, out, s, host) else socksConnect(inp, out, s, host)
+            val tls = (SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(sock, host, 443, true) as SSLSocket
+            tls.use {
+                it.sslParameters = it.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                it.startHandshake()
+                it.outputStream.write("GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
+                it.outputStream.flush()
+                val head = it.inputStream.readNBytes(5)
+                return head.size == 5 && String(head, Charsets.US_ASCII) == "HTTP/"
+            }
+        }
+    }
+
+    private fun httpConnect(inp: InputStream, out: OutputStream, s: ProxyServer, host: String = HOST) {
         val auth = if (s.user.isNotEmpty()) {
             val b = Base64.encodeToString("${s.user}:${s.pass}".toByteArray(), Base64.NO_WRAP)
             "Proxy-Authorization: Basic $b\r\n"
         } else ""
-        out.write("CONNECT $HOST:443 HTTP/1.1\r\nHost: $HOST:443\r\n$auth\r\n".toByteArray())
+        out.write("CONNECT $host:443 HTTP/1.1\r\nHost: $host:443\r\n$auth\r\n".toByteArray())
         out.flush()
         val head = StringBuilder()
         while (!head.endsWith("\r\n\r\n")) {
@@ -86,7 +145,7 @@ object Checker {
         if (code !in 200..299) throw IllegalStateException("отказ $code")
     }
 
-    private fun socksConnect(inp: InputStream, out: OutputStream, s: ProxyServer) {
+    private fun socksConnect(inp: InputStream, out: OutputStream, s: ProxyServer, host: String = HOST) {
         val withAuth = s.user.isNotEmpty()
         out.write(if (withAuth) byteArrayOf(5, 1, 2) else byteArrayOf(5, 1, 0))
         out.flush()
@@ -103,7 +162,7 @@ object Checker {
             }
             else -> throw IllegalStateException("способ входа не подходит")
         }
-        val h = HOST.toByteArray()
+        val h = host.toByteArray()
         out.write(byteArrayOf(5, 1, 0, 3, h.size.toByte()) + h + byteArrayOf(1, 0xBB.toByte()))
         out.flush()
         val r = readN(inp, 4)

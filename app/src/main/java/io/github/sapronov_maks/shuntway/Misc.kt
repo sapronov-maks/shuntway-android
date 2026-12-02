@@ -9,6 +9,31 @@ import org.json.JSONObject
 import java.security.SecureRandom
 
 /** Приложения телефона для правил: те, что видны в меню запуска (+ уже с правилами). Только пока окно открыто. */
+/**
+ * Android 17 (targetSdk 37): подключаться к устройствам локальной сети (192.168.x, 10.x, 172.16–31.x, fc00::/7 …)
+ * приложение может только с разрешением ACCESS_LOCAL_NETWORK («Устройства поблизости»). Нужно, если прокси или
+ * ссылка подписки — в локальной сети (прокси на ПК или роутере дома); иначе не спрашиваем.
+ */
+object LocalNet {
+    const val PERM = "android.permission.ACCESS_LOCAL_NETWORK"
+
+    fun needed(s: Settings): Boolean =
+        s.proxies.any { !it.gone && isLocal(it.kind.address) } ||
+            s.subs.any { isLocal(runCatching { java.net.URI(it.url).host }.getOrNull().orEmpty()) }
+
+    fun isLocal(host: String): Boolean {
+        val h = host.trim().trim('[', ']').lowercase()
+        if (h.isEmpty()) return false
+        if (h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home.arpa")) return true
+        val v4 = h.split('.').mapNotNull { it.toIntOrNull() }
+        if (v4.size == 4 && h.count { it == '.' } == 3) {
+            val (a, b) = v4
+            return a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || (a == 169 && b == 254)
+        }
+        return h.contains(':') && (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80"))
+    }
+}
+
 object Apps {
     data class App(val pkg: String, val label: String)
 
@@ -37,6 +62,14 @@ object Apps {
         cache = list
         return list
     }
+
+    private var newest: List<String>? = null
+
+    /** Недавно установленные и обновлённые приложения (из списка «Все») — первыми; считается один раз за запуск. */
+    @Synchronized
+    fun newest(ctx: Context): List<String> = newest ?: all(ctx).map { it.pkg }.sortedByDescending { pkg ->
+        runCatching { ctx.packageManager.getPackageInfo(pkg, 0).lastUpdateTime }.getOrDefault(0L)
+    }.take(10).also { newest = it }
 
     @Synchronized
     fun label(ctx: Context, pkg: String): String = labels.getOrPut(pkg) {
@@ -87,7 +120,8 @@ object Backup {
 
     fun export(a: MainActivity, uri: Uri) {
         runCatching {
-            a.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(a.settings.toJson().toString(1).toByteArray()) }
+            // Без серверов подписок (В17): их отдаст провайдер, когда подписка обновится после загрузки.
+            a.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(a.settings.exportJson().toString(1).toByteArray()) }
         }.onSuccess { a.toast("Сохранено") }.onFailure { a.toast("Не сохранилось: ${it.message}") }
     }
 
@@ -105,11 +139,15 @@ object Backup {
             a.ui.post {
                 if (a.isFinishing) return@post
                 r.onSuccess { s ->
-                    a.confirm("Загрузить настройки?", "Прокси: ${s.proxies.size}, правил приложений: ${s.apps.size}, сайтов: ${s.sites.size}. " +
-                        "Текущие настройки заменятся.", "Загрузить") {
+                    val own = s.groups.filter { it.sub.isEmpty() }.sumOf { it.proxies.size }
+                    a.confirm("Загрузить настройки?", "Прокси: $own, подписок: ${s.subs.size}, правил приложений: ${s.apps.size}, " +
+                        "сайтов: ${s.sites.size}. Текущие настройки заменятся." +
+                        (if (s.subs.isNotEmpty()) " Серверы подписок скачаются заново." else ""), "Загрузить") {
                         a.save(s)
                         Journal.add(a, false, "Настройки загружены из файла")
                         a.render()
+                        // Серверов подписок в копии нет (В17) — скачать сразу.
+                        s.subs.forEach { sub -> a.updateSub(sub.id, manual = false) }
                     }
                 }.onFailure { a.toast("Не читается: ${it.message}") }
             }

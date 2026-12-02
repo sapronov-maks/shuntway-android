@@ -230,7 +230,9 @@ object Subs {
     }
 
     /** Что изменилось при обновлении — для журнала. */
-    class Merged(val servers: Int, val added: Int, val changed: Int, val gone: Int)
+    class Merged(val servers: Int, val added: Int, val changed: Int, val gone: Int,
+                 /** Пропали только что (раньше были в подписке), а на них правила или общий выход — спросить, что делать (В17). */
+                 val newlyGone: List<String> = emptyList())
 
     /**
      * Разложить ответ по группам подписки. Сервер узнаётся по разделу и месту в нём ([proxyId]): сменил провайдер
@@ -238,6 +240,7 @@ object Subs {
      */
     fun merge(s: Settings, subId: String, f: Fetched, now: Long): Pair<Settings, Merged> {
         val sub = s.subs.firstOrNull { it.id == subId } ?: return s to Merged(0, 0, 0, 0)
+        val newlyGone = mutableListOf<String>()
         val names = f.sections.map { it.name }
         val off = sub.off.filter { it in names }
         val first = s.groups.indexOfFirst { it.sub == subId }.let { if (it < 0) s.groups.size else it }
@@ -259,37 +262,44 @@ object Subs {
                 val taken = (rest + old + fresh).map { it.id }.toSet()
                 generateSequence(1) { it + 1 }.map { n -> if (n == 1) "g-sub" else "g-sub-$n" }.first { it !in taken }
             }
+            // Свои имена серверов из загруженной копии настроек (В17) — накладываются один раз.
+            val pending = prev?.pendingNames.orEmpty()
             val proxies = sec.servers.map { srv ->
                 val id = proxyId(subId, sec.name, srv.key)
                 ids += id
                 count++
                 val o = oldProxy[id]
-                if (o == null) { added++; Proxy(id, "", srv.kind) }
+                if (o == null) { added++; Proxy(id, pending[id].orEmpty(), srv.kind) }
                 else {
                     if (o.kind != srv.kind || o.gone) changed++
-                    o.copy(kind = srv.kind, check = if (o.kind == srv.kind) o.check else null, gone = false)
+                    o.copy(name = o.name.ifEmpty { pending[id].orEmpty() }, kind = srv.kind,
+                        check = if (o.kind == srv.kind) o.check else null, gone = false)
                 }
             }
             val name = prev?.name ?: sec.name
-            // Провайдер даёт автовыбор — «Авто» сразу включён (пользователь может выключить; обновление не трогает).
+            // «Авто» во всех разделах — включено у каждого, и у нового, с расписанием проверки как у подписки (В19). Иначе —
+            // как было; новый раздел: провайдер даёт автовыбор — «Авто» сразу включён (обновление выбор не трогает).
             fresh += Group(gid, name, proxies, sub = subId, section = sec.name,
                 sameAs = sec.dupOf?.let { f.sections[it].name }.orEmpty(),
-                auto = prev?.auto ?: sec.balancer, autoPick = prev?.autoPick.orEmpty())
+                auto = sub.autoAll || (prev?.auto ?: sec.balancer), autoPick = prev?.autoPick.orEmpty(),
+                autoName = prev?.autoName.orEmpty(), autoCfg = if (sub.autoAll) sub.autoCfg else prev?.autoCfg ?: AutoCfg(),
+                autoChecked = prev?.autoChecked ?: 0, autoDecided = prev?.autoDecided ?: 0)
         }
         // Пропавшие серверы с правилами — серыми в своей группе (или в прежней, если пропал раздел).
         for (og in old) for (p in og.proxies) {
             if (p.id in ids || p.id !in used) continue
             gone++
+            if (!p.gone) newlyGone += p.id
             val kept = p.copy(gone = true)
             val i = fresh.indexOfFirst { it.id == og.id }
             if (i >= 0) fresh[i] = fresh[i].copy(proxies = fresh[i].proxies + kept)
-            else fresh += og.copy(proxies = listOf(kept))
+            else fresh += og.copy(proxies = listOf(kept), auto = false)
         }
         val at = s.groups.take(first).count { it.sub != subId }
         val groups = rest.toMutableList().apply { addAll(at, fresh) }
         val newSub = sub.copy(sections = names, off = off, info = f.info, updated = now, tried = now, error = "")
         return s.copy(groups = groups, subs = s.subs.map { if (it.id == subId) newSub else it }) to
-            Merged(count, added, changed, gone)
+            Merged(count, added, changed, gone, newlyGone)
     }
 
     /** Убрать подписку и её группы; правила на её серверы станут «по умолчанию». */

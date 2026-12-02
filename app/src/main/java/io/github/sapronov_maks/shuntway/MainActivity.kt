@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.ColorDrawable
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -63,16 +64,69 @@ class MainActivity : Activity() {
     internal val autoRefs = HashMap<String, MutableList<Pair<android.widget.TextView, Boolean>>>()
     /** Закреплённая часть раздела над прокруткой (на «Выходах» — режим и кнопка); задаёт сам раздел при отрисовке. */
     internal var pinned: View? = null
+    /*
+     * Ссылки на части экрана, которые меняются сами (ход проверки, обновления, состояние VPN): их правят на месте,
+     * экран целиком не пересобирается (п. 4, 8 отзыва 02.12 — для всего приложения).
+     */
+    internal var homeList: LinearLayout? = null
+    internal var homeSeg: LinearLayout? = null
+    /** Что «Выходы» показывали о состоянии VPN при отрисовке — перерисовка, только если оно изменилось. */
+    internal var homeSig: String = ""
+    /** То же для «Настроек» (Xray запущен, «Постоянный VPN»): В6 — раньше показывало «не запущен», пока не было связи со службой. */
+    internal var settingsSig: String = ""
+    /** Строки выходов (id выхода → строки): подсветка выбранного до «Переключить» — на месте. */
+    internal val rowBoxes = HashMap<String, MutableList<View>>()
+    /** Строка состояния подписки («обновление…», срок) — по id подписки. */
+    internal val subLines = HashMap<String, android.widget.TextView>()
+    /** «Настройки» → «Обновление»: строка хода проверки и скачивания. */
+    internal var updLine: android.widget.TextView? = null
 
     private lateinit var content: FrameLayout
     private lateinit var topBar: LinearLayout
     private lateinit var nav: LinearLayout
     private var pendingStart = false
+    private var imeShown = false
+    /** Пропавшие серверы, о которых уже спросили за этот запуск окна, и открыт ли вопрос (В17). */
+    internal val goneAsked = HashSet<String>()
+    internal var goneOpen = false
+    /** Срок подписок и «Авто», пока окно открыто (закрыто — служба VPN). */
+    private val dueTick = Runnable { runDue() }
+    /** Окно не на экране (между onPause и onResume). */
+    private var paused = true
+    /** Когда файл настроек записан этим окном (или прочитан) — чтобы заметить запись службы VPN. */
+    private var storeStamp = 0L
+    private var downX = 0f
+    private var downY = 0f
+
+    /**
+     * Нажатие мимо поля ввода снимает с него фокус и прячет клавиатуру (В13 отзыва 02.12) — после того, как нажатие
+     * обработано (строка, на которую нажали, успевает сработать). Прокрутка пальцем — не нажатие.
+     */
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        val handled = super.dispatchTouchEvent(ev)
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY }
+            android.view.MotionEvent.ACTION_UP -> {
+                val f = currentFocus as? android.widget.EditText
+                val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+                if (f != null && Math.abs(ev.rawX - downX) < slop && Math.abs(ev.rawY - downY) < slop) {
+                    val r = android.graphics.Rect()
+                    f.getGlobalVisibleRect(r)
+                    if (!r.contains(ev.rawX.toInt(), ev.rawY.toInt())) ui.post { if (currentFocus === f) hideKeyboard() }
+                }
+            }
+        }
+        return handled
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Store.load(this)
-        control = Control(this) { ui.post { if (tab == Tab.HOME && form == null) render() } }
+        storeStamp = Store.stamp(this)
+        // Отметка «VPN включил пользователь» ведётся с этой версии: включён сейчас — отметить (обновление с прежней).
+        if (vpnOn()) { Status.wantKnown(this); Status.want(this, true) }
+        // Связь со службой появилась или пропала — «Выходы» перерисовываются, только если что-то изменилось.
+        control = Control(this) { ui.post { refreshState() } }
         window.setBackgroundDrawable(ColorDrawable(C.BG))
 
         content = FrameLayout(this)
@@ -84,21 +138,34 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(C.NAV)
         }
+        val navLine = View(this).apply { setBackgroundColor(0xFF23262B.toInt()) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(C.BG)
+            // Снятый с поля фокус уходит сюда, а не на первое поле экрана (иначе поиск тут же получает его снова).
+            isFocusable = true
+            isFocusableInTouchMode = true
             addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(content, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(View(context).apply { setBackgroundColor(0xFF23262B.toInt()) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
+            addView(navLine, LinearLayout.LayoutParams(MATCH_PARENT, 1))
             addView(nav, LinearLayout.LayoutParams(MATCH_PARENT, dp(68)))
         }
         // Отступы под системные полосы (Android 15+ рисует окно под ними).
         root.setOnApplyWindowInsetsListener { v, ins ->
             val bars = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
             v.setPadding(0, bars.top, 0, bars.bottom)
+            // Клавиатура открыта — нижнего меню нет (В11 отзыва 02.12: оно стояло над клавиатурой и отнимало место).
+            // Закрылась («Назад», свайп) — фокус с поля уходит (В13: иначе поиск так и остаётся в фокусе).
+            val ime = ins.isVisible(WindowInsets.Type.ime())
+            nav.visibility = if (ime) View.GONE else View.VISIBLE
+            navLine.visibility = nav.visibility
+            if (imeShown && !ime) (currentFocus as? android.widget.EditText)?.clearFocus()
+            imeShown = ime
             ins
         }
         setContentView(root)
+        // Фокус на поле появился или ушёл — «Назад» сначала снимает его (В13), и на «Выходах» тоже.
+        root.viewTreeObserver.addOnGlobalFocusChangeListener { _, _ -> syncBack() }
 
         if (savedInstanceState == null && FirstRun.needed(this)) form = { firstRunView() }
         render()
@@ -107,18 +174,39 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        paused = false
         control.bind()
+        // Пока окно было закрыто, служба VPN могла обновить подписку или проверить «Авто» (В19) — взять её итоги.
+        if (Store.stamp(this) != storeStamp) {
+            settings = Store.load(this)
+            storeStamp = Store.stamp(this)
+        }
+        checkDown()
         render()
         // Раз в сутки, только пока окно открыто: нашлась новая версия — показать.
-        Updater.maybeCheck(this) { if (form == null) render() }
+        if (settings.updateCheck) Updater.maybeCheck(this) { if (form == null) render() }
         // Включённый прокси не бывает «не проверен».
         if (vpnOn()) checkActive(onlyUnchecked = true)
-        // Подписки — когда подошёл срок (только пока окно открыто).
+        // Подписки и «Авто» — когда подошёл срок (окно открыто — делает оно; закрыто — служба VPN).
+        runDue()
+        askGone()
+        askLocalNetwork()
+    }
+
+    /** Подошедшее по сроку — сейчас, следующее — отложенным событием (только пока окно на экране). */
+    private fun runDue() {
+        ui.removeCallbacks(dueTick)
         updateDueSubs()
+        checkDueAutos()
+        val next = Work.nextDue(settings, autos = vpnOn()) ?: return
+        val wait = (next - System.currentTimeMillis() / 1000).coerceAtLeast(60) * 1000
+        ui.postDelayed(dueTick, wait)
     }
 
     override fun onPause() {
         super.onPause()
+        paused = true
+        ui.removeCallbacks(dueTick)
         stopConnections()
         control.unbind()
     }
@@ -128,7 +216,10 @@ class MainActivity : Activity() {
      * раздел — закрываем их; на главной обработчик снят, и «Назад» сворачивает окно как обычно.
      */
     private val back = android.window.OnBackInvokedCallback {
-        if (form != null) {
+        if (currentFocus is android.widget.EditText) {
+            hideKeyboard()
+            syncBack()
+        } else if (form != null) {
             form = null
             render()
         } else if (tab != Tab.HOME) {
@@ -138,7 +229,7 @@ class MainActivity : Activity() {
     private var backOn = false
 
     private fun syncBack() {
-        val want = form != null || tab != Tab.HOME
+        val want = form != null || tab != Tab.HOME || currentFocus is android.widget.EditText
         if (want == backOn) return
         if (want) onBackInvokedDispatcher.registerOnBackInvokedCallback(
             android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
@@ -159,10 +250,13 @@ class MainActivity : Activity() {
     fun render() {
         val what: Any = form ?: tab
         val same = what == shown
-        val oldScroll = if (same) content.firstScroll()?.scrollY ?: 0 else 0
+        val oldSv = if (same) content.firstScroll() else null
+        val oldScroll = oldSv?.scrollY ?: 0
         val focus = if (same) currentFocus as? android.widget.EditText else null
         val focusHint = focus?.hint?.toString()
         val focusSel = focus?.selectionStart ?: 0
+        // Другой экран или форма — клавиатура от прошлого поля не остаётся висеть (п. 21 отзыва 02.12 — везде).
+        if (!same) hideKeyboard()
         content.removeAllViews()
         pinned = null
         val v = form?.invoke() ?: when (tab) {
@@ -171,26 +265,81 @@ class MainActivity : Activity() {
             Tab.CONNECTIONS -> connectionsView()
             Tab.SETTINGS -> settingsView()
         }
-        content.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // Тот же экран — та же прокрутка: новое содержимое кладётся в прежний ScrollView, а не в новый с
+        // восстановлением позиции. Новый ScrollView на телефоне (HyperOS) на кадр показывал начало — всё мерцало
+        // при каждой перерисовке, на всех вкладках (п. 4, 8 отзыва 02.12; ход обновления — каждый процент).
+        val newSv = v.firstScroll()
+        if (oldSv != null && newSv != null) {
+            val child = newSv.getChildAt(0)
+            if (child != null) {
+                newSv.removeView(child)
+                oldSv.removeAllViews()
+                (oldSv.parent as? android.view.ViewGroup)?.removeView(oldSv)
+                val parent = newSv.parent as? android.view.ViewGroup
+                if (parent == null) {
+                    oldSv.addView(child)
+                    content.addView(oldSv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                } else {
+                    val i = parent.indexOfChild(newSv)
+                    val lp = newSv.layoutParams
+                    parent.removeView(newSv)
+                    oldSv.addView(child)
+                    parent.addView(oldSv, i, lp)
+                    content.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                }
+            } else content.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        } else content.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         shown = what
         renderTop()
-        // Перерисовка (итог проверки, «Соединения») не сбрасывает прокрутку и не уводит из поиска. Прокрутка — до
-        // первого кадра (раньше — после него: экран на миг вставал в начало и прыгал обратно — «мерцание», 02.12).
-        if (oldScroll > 0) v.firstScroll()?.let { sv ->
+        // Подстраховка: если прокрутка всё же сбилась (поле ввода попросило показать себя) — вернуть до кадра.
+        if (oldScroll > 0) content.firstScroll()?.let { sv ->
             sv.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
                 override fun onPreDraw(): Boolean {
                     sv.viewTreeObserver.removeOnPreDrawListener(this)
-                    sv.scrollTo(0, oldScroll)
+                    if (sv.scrollY != oldScroll) sv.scrollTo(0, oldScroll)
                     return true
                 }
             })
         }
-        if (focusHint != null) v.findEditText(focusHint)?.let { f ->
+        // Поле ввода могло переехать в закреплённую шапку — искать и там.
+        if (focusHint != null) (content.findEditText(focusHint) ?: topBar.findEditText(focusHint))?.let { f ->
             f.requestFocus()
             f.setSelection(focusSel.coerceIn(0, f.text.length))
         }
         renderNav()
         syncBack()
+    }
+
+    /**
+     * Связь со службой VPN появилась или пропала, служба сменила состояние: «Выходы» и «Настройки» перерисовываются,
+     * только если то, что они показывают о VPN, правда изменилось (иначе — мерцание на каждое событие).
+     */
+    fun refreshState() {
+        checkDown()
+        if (form != null || isFinishing) return
+        when (tab) {
+            Tab.HOME -> refreshHomeState()
+            Tab.SETTINGS -> if (settingsStateSig() != settingsSig) render()
+            else -> {}
+        }
+    }
+
+    /** Спрятать клавиатуру и снять фокус с поля ввода. */
+    fun hideKeyboard() {
+        currentFocus?.let { f ->
+            getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(f.windowToken, 0)
+            f.clearFocus()
+        }
+    }
+
+    /** Перерисовать закреплённую шапку раздела (режим, кнопка, что сейчас) — без пересборки списка. */
+    fun renderPinned() {
+        if (form != null) return
+        when (tab) {
+            Tab.HOME -> pinned = homePinned()
+            else -> return
+        }
+        renderTop()
     }
 
     /**
@@ -260,16 +409,43 @@ class MainActivity : Activity() {
 
     /** Сохранить настройки; reload — перечитать в службе VPN, если она работает. */
     fun save(s: Settings, reload: Boolean = true) {
+        // Окно уже закрыто, а служба VPN за это время записала свои итоги (обновила подписку) — её настройки новее:
+        // запоздалое (итог проверки из фона окна) не затирает их.
+        if (paused && Store.stamp(this) != storeStamp) {
+            settings = Store.load(this)
+            storeStamp = Store.stamp(this)
+            return
+        }
+        // Экономия батареи была включена, а одну из её настроек включили (где угодно) — она выключилась: сказать,
+        // остальное остаётся экономным, возвращать прежнее уже нечего.
+        var s = s
+        if (settings.ecoOn && !s.ecoOn && s.ecoBack != null) {
+            s = s.copy(ecoBack = null)
+            toast("Экономия батареи выключена: вы включили ${s.ecoBreak()}")
+        }
         settings = s
         Store.save(this, s)
+        storeStamp = Store.stamp(this)
+        askLocalNetwork()
         if (reload && Status.read(this).state == Status.State.ON) {
             // Служба перечитает сама и не тронет туннель, если для пересылки ничего не изменилось.
             TunnelService.start(this)
-            ui.postDelayed({ if (tab == Tab.HOME && form == null) render() }, 700)
+            ui.postDelayed({ refreshHomeState() }, 700)
         }
     }
 
     fun vpnOn(): Boolean = Status.read(this).state == Status.State.ON
+
+    /**
+     * Служба VPN погибла (Android закрыл, падение): Android 17 её сам не поднимет. Status.read это замечает и пишет
+     * «выключено» с причиной под кнопкой; окно открыто — сторож с уведомлением уже не нужен.
+     */
+    private fun checkDown() {
+        if (control.connected) return
+        val st = Status.read(this)
+        if (st.state == Status.State.OFF && st.text == Status.DOWN)
+            runCatching { getSystemService(android.app.AlarmManager::class.java)?.cancel(TunnelService.downIntent(this)) }
+    }
 
     fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
@@ -282,13 +458,18 @@ class MainActivity : Activity() {
             return
         }
         Status.write(this, Status.State.OFF, "")
+        Status.wantKnown(this)
+        Status.want(this, true)
         TunnelService.start(this)
         if (settings.mode.viaVpn) Usage.add(this, settings.vpn)
-        checkActive()
+        // «Включить»: VPN уже идёт на лучшем из прошлой проверки; по новой — все «Авто» сразу на лучший.
+        checkActive(toBest = settings.uses().keys)
         followStatus()
     }
 
     fun stopVpn() {
+        Status.wantKnown(this)
+        Status.want(this, false)
         TunnelService.stop(this)
         followStatus()
     }
@@ -307,12 +488,31 @@ class MainActivity : Activity() {
             if (token != followToken || isFinishing) return
             val now = Status.read(this).state
             if (now != from || --left <= 0) {
-                if (form == null) render()
+                if (form == null) { if (tab == Tab.HOME || tab == Tab.SETTINGS) refreshState() else render() }
                 return
             }
             ui.postDelayed({ tick() }, 400)
         }
         ui.postDelayed({ tick() }, 300)
+    }
+
+    /** Спрашивали ли за этот запуск окна разрешение на локальную сеть (не спрашивать по кругу). */
+    private var localAsked = false
+
+    /** Прокси или подписка в локальной сети, а разрешения нет (Android 17) — спросить один раз за запуск окна. */
+    fun askLocalNetwork() {
+        if (Build.VERSION.SDK_INT < 37 || localAsked) return
+        if (checkSelfPermission(LocalNet.PERM) == PackageManager.PERMISSION_GRANTED || !LocalNet.needed(settings)) return
+        localAsked = true
+        requestPermissions(arrayOf(LocalNet.PERM), REQ_LOCAL)
+    }
+
+    @Deprecated("Activity без AndroidX")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        @Suppress("DEPRECATION")
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_LOCAL && grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED)
+            toast("Без разрешения «Устройства поблизости» прокси и подписки в домашней сети (192.168.…, 10.…) не работают")
     }
 
     fun askNotifications() {
@@ -347,7 +547,8 @@ class MainActivity : Activity() {
     }
 
     fun ask(title: String, value: String, ok: String, action: (String) -> Unit) {
-        val f = field(value)
+        // Прежнее значение выделено целиком: начали печатать — оно заменяется (не дописывается в конец).
+        val f = field(value).apply { setSelectAllOnFocus(true); requestFocus() }
         val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(f) }
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(title).setView(box)
@@ -359,6 +560,7 @@ class MainActivity : Activity() {
     companion object {
         const val REQ_VPN = 1
         const val REQ_NOTIFY = 2
+        const val REQ_LOCAL = 5
         const val REQ_EXPORT = 3
         const val REQ_IMPORT = 4
     }

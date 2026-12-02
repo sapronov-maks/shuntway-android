@@ -163,8 +163,56 @@ data class Group(val id: String, val name: String, val proxies: List<Proxy>,
                  /** «Автовыбор»: у группы есть выход «Авто — лучший из группы» (id — [AUTO] + id группы). */
                  val auto: Boolean = false,
                  /** Лучший по последней проверке группы — с него «Авто» начинает. */
-                 val autoPick: String = "") {
+                 val autoPick: String = "",
+                 /** Проверка «Авто» по расписанию (как `autosel` на ПК). У раздела подписки с «Авто во всех» — как у подписки. */
+                 val autoCfg: AutoCfg = AutoCfg(),
+                 /** Последняя проверка группы для «Авто», unix-время (с). */
+                 val autoChecked: Long = 0,
+                 /**
+                  * Когда «Авто» последний раз выбрало сервер по проверке (мс; только на телефоне). Новое решение служба
+                  * применяет, даже если порядок серверов тот же: пересылка могла уйти с выбранного при сбое.
+                  */
+                 val autoDecided: Long = 0,
+                 /** Своё название «Авто» (долгое нажатие на «Авто» → «Переименовать», В7 отзыва 02.12); пусто — по группе. */
+                 val autoName: String = "",
+                 /** Свои имена серверов из загруженной копии (В17) — наложатся при первом обновлении подписки. */
+                 val pendingNames: Map<String, String> = emptyMap()) {
     val autoId: String get() = AUTO + id
+
+    /**
+     * Название «Авто» вне своей группы — везде одинаково (список, шапка, «Правила», выбор выхода, «Соединения»): своё,
+     * если задано; иначе по имени группы, а если в нём уже есть «Авто» (так называют разделы подписки) — без повтора
+     * (п. 18 отзыва 02.12). Обновление подписки названия не трогает.
+     */
+    val autoTitle: String get() = autoName.ifEmpty { if (name.contains("авто", ignoreCase = true)) name else "Авто — $name" }
+
+    /** Когда проверять «Авто» по расписанию (unix, с); null — «Авто» нет или «Не проверять». */
+    fun autoDue(): Long? = if (!auto || !autoCfg.check) null else autoChecked + autoCfg.every * 60L
+
+    /**
+     * Проверка группы закончилась (итоги уже в прокси): запомнить время и при нужде сменить сервер «Авто» — как
+     * `auto_checked` на ПК. Текущий не отвечает — на лучший из отвечающих; «на более быстрый» — ещё и когда другой
+     * заметно быстрее (на 30 % и не меньше чем на 50 мс), чтобы выход не прыгал между почти равными.
+     */
+    /** toBest — на лучший, даже если текущий отвечает (проверка при «Включить», решение пользователя 02.12). */
+    fun afterCheck(now: Long, toBest: Boolean = false): Group {
+        val alive = proxies.filter { !it.gone && it.check?.ok == true }
+        val best = alive.minByOrNull { it.check!!.ms }
+        val cur = proxies.firstOrNull { it.id == autoPick && !it.gone }
+        val to = when {
+            best == null -> null
+            cur == null -> best.id
+            cur.check?.ok != true -> best.id
+            toBest -> best.id
+            autoCfg.faster && best.id != cur.id -> {
+                val cm = cur.check.ms
+                val bm = best.check!!.ms
+                if (bm * 10 <= cm * 7 && cm - bm >= 50) best.id else null
+            }
+            else -> null
+        }
+        return copy(autoChecked = now, autoPick = to ?: autoPick, autoDecided = System.currentTimeMillis())
+    }
 
     /**
      * Кандидаты «Авто» по порядку: выбранный при последней проверке (если отвечал), затем отвечавшие — по
@@ -182,6 +230,31 @@ data class Group(val id: String, val name: String, val proxies: List<Proxy>,
 
 /** Приставка id выхода «Авто» группы (как `auto-` на ПК). */
 const val AUTO = "auto-"
+
+/**
+ * Проверка «Авто» по расписанию (В19 отзыва 02.12, как `AutoSettings` на ПК; решение пользователя 02.12): check —
+ * проверять ли (по умолчанию нет). Проверять — пока VPN включён и «Авто» где-то выбрано, группа проверяется раз в
+ * every минут (light — лёгкая проверка, только подключение к серверу; иначе полная, запрос через сервер; faster —
+ * переходить и на заметно более быстрый). Уход с упавшего сервера (три неудачи подряд → контрольная проверка → мёртв —
+ * следующий) у «Авто» есть всегда, от расписания не зависит.
+ * В файле — как на ПК: every 0 — не проверять; частота запоминается отдельно (freq).
+ */
+data class AutoCfg(val check: Boolean = false, val every: Int = 60, val light: Boolean = true, val faster: Boolean = false) {
+    companion object {
+        /** Частоты на выбор, минут (меньше 30 — нельзя). */
+        val EVERY = listOf(30, 60, 120, 240)
+
+        fun everyText(m: Int): String = when {
+            m < 60 -> "раз в $m мин"
+            m == 60 -> "раз в час"
+            else -> "раз в ${m / 60} ч"
+        }
+    }
+
+    /** Что показать у группы: «Проверка раз в час, лёгкая» / «Без проверки по расписанию». */
+    val text: String get() = if (!check) "Без проверки по расписанию"
+        else "Проверка " + everyText(every) + if (light) ", лёгкая" else ", полная"
+}
 
 /** Как часто обновлять подписку: как просит провайдер, раз в N часов, только вручную. */
 data class Every(val how: String = "provider", val hours: Int = 0)
@@ -224,6 +297,14 @@ data class Subscription(
     val tried: Long = 0,
     /** Ошибка последней попытки; пусто — обошлось. */
     val error: String = "",
+    /**
+     * «Авто» во всех разделах (В19): включено — у всех разделов подписки, и у новых, «Авто» есть, проверка по
+     * расписанию — как задано здесь; в разделе не выключить. Выключено — у каждого раздела своё.
+     */
+    val autoAll: Boolean = false,
+    val autoCfg: AutoCfg = AutoCfg(),
+    /** Проверять серверы сразу после обновления (и выбрать лучший для «Авто» разделов — по этой проверке). */
+    val checkAfter: Boolean = true,
 ) {
     /** Через сколько часов обновлять; null — только вручную. Провайдер не просит — раз в сутки. */
     fun periodHours(): Int? = when (every.how) {
@@ -270,7 +351,84 @@ data class Settings(
     val notifyIcon: Boolean = false,
     /** Вести журнал соединений всё время, пока VPN включён (а не только пока открыт экран). По умолчанию — нет. */
     val connLog: Boolean = false,
+    /**
+     * Проверки «Авто» и обновление подписок и во сне (В19): Android будит телефон к сроку (не чаще ~раза в 15 мин).
+     * Выключено (по умолчанию) — работа ждёт, пока телефон проснётся сам: лишних пробуждений нет.
+     */
+    val sleepWork: Boolean = false,
+    /** Служба VPN погибла (Android закрыл, падение), а VPN не выключали — уведомление «нажмите, чтобы включить». */
+    val notifyDown: Boolean = true,
+    /** Искать новую версию раз в сутки, когда открыто окно; выключено — только кнопкой «Проверить». */
+    val updateCheck: Boolean = true,
+    /** Что было до «Экономии батареи» (JSON, вернуть при её выключении); null — нечего возвращать. */
+    val ecoBack: String? = null,
 ) {
+    /*
+     * Экономия батареи (решение пользователя 02.12): не отдельный режим, а положение настроек — подписки только
+     * вручную, без проверки после обновления, «Авто» без проверки по расписанию, «во сне», «VPN выключился», журнал
+     * соединений и поиск новой версии выключены. Включена, пока все они такие: поменяли любую где угодно — выключена.
+     */
+
+    /** Что мешает экономии (для подсказки «вы включили …»); null — экономия включена. */
+    fun ecoBreak(): String? {
+        subs.firstOrNull { it.every.how != "manual" }?.let { return "обновление подписки «${it.title}» по сроку" }
+        subs.firstOrNull { it.checkAfter }?.let { return "проверку «Авто» после обновления подписки «${it.title}»" }
+        subs.firstOrNull { it.autoAll && it.autoCfg.check }?.let { return "проверку «Авто» по расписанию у подписки «${it.title}»" }
+        groups.firstOrNull { it.auto && it.autoCfg.check }?.let { return "проверку «Авто» по расписанию у группы «${it.name}»" }
+        return when {
+            sleepWork -> "«Проверять и во сне»"
+            notifyDown -> "«Сообщать, если VPN выключился сам»"
+            connLog -> "журнал соединений"
+            updateCheck -> "поиск новой версии"
+            else -> null
+        }
+    }
+
+    val ecoOn: Boolean get() = ecoBreak() == null
+
+    /** Включить экономию: всё экономное, прежнее — в [ecoBack]. */
+    fun withEco(): Settings {
+        val back = JSONObject()
+            .put("subs", JSONObject().apply {
+                subs.forEach { put(it.id, JSONObject().put("how", it.every.how).put("hours", it.every.hours)
+                    .put("check_after", it.checkAfter).put("auto_check", it.autoCfg.check)) }
+            })
+            .put("groups", JSONArray().apply { groups.filter { it.autoCfg.check }.forEach { put(it.id) } })
+            .put("sleep_work", sleepWork).put("notify_down", notifyDown).put("conn_log", connLog).put("update_check", updateCheck)
+        return copy(
+            subs = subs.map { it.copy(every = Every("manual"), checkAfter = false, autoCfg = it.autoCfg.copy(check = false)) },
+            groups = groups.map { it.copy(autoCfg = it.autoCfg.copy(check = false)) },
+            sleepWork = false, notifyDown = false, connLog = false, updateCheck = false,
+            ecoBack = back.toString(),
+        )
+    }
+
+    /**
+     * Выключить экономию: вернуть, что было до неё (подписки и группы, что появились позже, — как по умолчанию).
+     * Возвращать нечего (всё выключили по одному) — как по умолчанию.
+     */
+    fun withoutEco(): Settings {
+        val b = ecoBack?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
+        val bs = b.optJSONObject("subs") ?: JSONObject()
+        val checked = b.optJSONArray("groups").let { a -> (0 until (a?.length() ?: 0)).map { a!!.optString(it) }.toSet() }
+        var s = copy(
+            subs = subs.map { sub ->
+                val o = bs.optJSONObject(sub.id)
+                if (o == null) sub.copy(every = Every(), checkAfter = true)
+                else sub.copy(every = Every(o.optString("how", "provider").ifEmpty { "provider" }, o.optInt("hours")),
+                    checkAfter = o.optBoolean("check_after", true), autoCfg = sub.autoCfg.copy(check = o.optBoolean("auto_check")))
+            },
+            groups = groups.map { if (it.id in checked) it.copy(autoCfg = it.autoCfg.copy(check = true)) else it },
+            sleepWork = b.optBoolean("sleep_work", false),
+            notifyDown = b.optBoolean("notify_down", true),
+            connLog = b.optBoolean("conn_log", false),
+            updateCheck = b.optBoolean("update_check", true),
+            ecoBack = null,
+        )
+        s.subs.filter { it.autoAll }.forEach { s = s.withSubAuto(it.id) }
+        return s
+    }
+
     val proxies: List<Proxy> get() = groups.flatMap { it.proxies }
 
     fun proxy(id: String?): Proxy? =
@@ -278,7 +436,7 @@ data class Settings(
 
     fun groupOf(id: String): Group? = groups.firstOrNull { g -> g.proxies.any { it.id == id } }
 
-    /** Группа выхода «Авто» по его id (если автовыбор у неё включён). */
+    /** Группа выхода «Авто» по его id. */
     fun autoGroup(id: String?): Group? =
         if (id == null || !id.startsWith(AUTO)) null else groups.firstOrNull { it.auto && it.autoId == id }
 
@@ -286,7 +444,7 @@ data class Settings(
     fun exitExists(id: String?): Boolean = proxy(id) != null || autoGroup(id) != null
 
     /** Название выхода для окна: прокси или «Авто — группа». */
-    fun exitTitle(id: String?): String? = proxy(id)?.title ?: autoGroup(id)?.let { "Авто — ${it.name}" }
+    fun exitTitle(id: String?): String? = proxy(id)?.title ?: autoGroup(id)?.autoTitle
 
     /** Убрать группу: её прокси и её «Авто» из правил (станут «по умолчанию»). */
     fun withoutGroup(g: Group): Settings {
@@ -326,6 +484,33 @@ data class Settings(
         g.copy(proxies = g.proxies.map { if (it.id == id) it.copy(check = c) else it })
     })
 
+    /** «Авто» во всех разделах подписки: у всех её разделов «Авто» включено, расписание проверки — как у подписки. */
+    fun withSubAuto(subId: String): Settings {
+        val sub = subs.firstOrNull { it.id == subId } ?: return this
+        if (!sub.autoAll) return this
+        return copy(groups = groups.map { g -> if (g.sub == subId) g.copy(auto = true, autoCfg = sub.autoCfg) else g })
+    }
+
+    /** Группы с «Авто», которое где-то выбрано (выход VPN или правило): только их и проверяем по таймеру. */
+    fun usedAutos(): List<Group> {
+        val ids = buildSet {
+            vpn?.let { add(it) }
+            apps.forEach { a -> (a.target as? Target.Via)?.let { add(it.proxyId) } }
+            sites.forEach { r -> (r.target as? Target.Via)?.let { add(it.proxyId) } }
+        }
+        return groups.filter { it.auto && it.autoId in ids }
+    }
+
+    /**
+     * Перевести всё, что шло через выход from (правила приложений и сайтов, общий выход), на to; to == null — «Без
+     * правила» (у общего выхода — не выбран). Для пропавших из подписки серверов (В17: спросить, что делать).
+     */
+    fun moveExit(from: String, to: String?): Settings = copy(
+        apps = apps.mapNotNull { a -> if ((a.target as? Target.Via)?.proxyId != from) a else to?.let { a.copy(target = Target.Via(it)) } },
+        sites = sites.mapNotNull { r -> if ((r.target as? Target.Via)?.proxyId != from) r else to?.let { r.copy(target = Target.Via(it)) } },
+        vpn = if (vpn == from) to else vpn,
+    )
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("groups", JSONArray().apply { groups.forEach { put(groupJson(it)) } })
         put("apps", JSONArray().apply { apps.forEach { put(JSONObject().put("pkg", it.pkg).put("target", targetJson(it.target))) } })
@@ -335,6 +520,31 @@ data class Settings(
         if (subs.isNotEmpty()) put("subs", JSONArray().apply { subs.forEach { put(subJson(it)) } })
         if (notifyIcon) put("notify_icon", true)
         if (connLog) put("conn_log", true)
+        if (sleepWork) put("sleep_work", true)
+        if (!notifyDown) put("notify_down", false)
+        if (!updateCheck) put("update_check", false)
+        ecoBack?.let { put("eco_back", it) }
+    }
+
+    /**
+     * Копия настроек в файл (В17): у подписок — ссылка, настройки и свои изменения, без самих серверов (их отдаст
+     * провайдер при обновлении после загрузки). Свои имена серверов подписки — отдельно («names»: id → имя):
+     * id сервера не меняется при обновлении (раздел и сервер у провайдера), имя наложится снова.
+     */
+    fun exportJson(): JSONObject = toJson().apply {
+        val groupsOut = JSONArray()
+        groups.forEach { g ->
+            val o = groupJson(g)
+            if (g.sub.isNotEmpty()) {
+                o.remove("proxies")
+                val names = JSONObject()
+                g.proxies.forEach { p -> if (p.name.isNotEmpty() && !p.gone) names.put(p.id, p.name) }
+                if (names.length() > 0) o.put("names", names)
+            }
+            groupsOut.put(o)
+        }
+        put("groups", groupsOut)
+        optJSONArray("subs")?.let { a -> for (i in 0 until a.length()) a.getJSONObject(i).apply { remove("updated"); remove("tried"); remove("error") } }
     }
 
     companion object {
@@ -353,6 +563,10 @@ data class Settings(
             subs = o.optJSONArray("subs").objects().mapNotNull(::sub),
             notifyIcon = o.optBoolean("notify_icon"),
             connLog = o.optBoolean("conn_log"),
+            sleepWork = o.optBoolean("sleep_work"),
+            notifyDown = o.optBoolean("notify_down", true),
+            updateCheck = o.optBoolean("update_check", true),
+            ecoBack = o.optString("eco_back").ifEmpty { null },
         )
 
         /** Подписка — те же ключи, что в настройках Windows-версии (`subs`). */
@@ -377,8 +591,30 @@ data class Settings(
                 updated = o.optLong("updated"),
                 tried = o.optLong("tried"),
                 error = o.optString("error"),
+                autoAll = o.optBoolean("auto_all"),
+                autoCfg = autoCfg(o.optJSONObject("autosel")),
+                checkAfter = o.optBoolean("check_after", true),
             )
         }
+
+        /**
+         * «autosel» (ключи как на ПК: every 0 — не проверять). Нет частоты (настройки до В19) — не проверять;
+         * нет «light» (настройки с ПК) — полная, как там; частота с ПК меньше 30 мин — 30.
+         */
+        private fun autoCfg(a: JSONObject?): AutoCfg {
+            if (a == null || !a.has("every")) return AutoCfg()
+            val every = a.optInt("every", 0)
+            val freq = a.optInt("freq", if (every > 0) every else 60)
+            return AutoCfg(
+                check = every > 0,
+                every = AutoCfg.EVERY.firstOrNull { it >= freq } ?: AutoCfg.EVERY.last(),
+                light = a.optBoolean("light", false),
+                faster = a.optBoolean("faster"),
+            )
+        }
+
+        private fun autoCfgJson(c: AutoCfg) = JSONObject().put("every", if (c.check) c.every else 0).put("freq", c.every)
+            .put("light", c.light).put("faster", c.faster)
 
         private fun subJson(s: Subscription) = JSONObject().apply {
             put("id", s.id)
@@ -395,6 +631,9 @@ data class Settings(
             put("updated", s.updated)
             put("tried", s.tried)
             put("error", s.error)
+            if (s.autoAll) put("auto_all", true)
+            put("autosel", autoCfgJson(s.autoCfg))
+            if (!s.checkAfter) put("check_after", false)
         }
 
         private fun JSONArray?.strings(): List<String> =
@@ -412,6 +651,11 @@ data class Settings(
             sameAs = o.optString("same_as"),
             auto = o.optBoolean("auto"),
             autoPick = o.optJSONObject("autosel")?.optString("pick").orEmpty(),
+            autoName = o.optString("auto_name"),
+            autoCfg = autoCfg(o.optJSONObject("autosel")),
+            autoChecked = o.optJSONObject("autosel")?.optLong("checked") ?: 0,
+            autoDecided = o.optJSONObject("autosel")?.optLong("decided") ?: 0,
+            pendingNames = o.optJSONObject("names")?.let { n -> n.keys().asSequence().associateWith { n.optString(it) } } ?: emptyMap(),
         )
 
         /** Прокси из JSON (как в файле настроек); для передачи в `:check`. */
@@ -475,7 +719,10 @@ data class Settings(
             if (g.section.isNotEmpty()) put("section", g.section)
             if (g.sameAs.isNotEmpty()) put("same_as", g.sameAs)
             if (g.auto) put("auto", true)
-            if (g.autoPick.isNotEmpty()) put("autosel", JSONObject().put("pick", g.autoPick))
+            put("autosel", autoCfgJson(g.autoCfg).put("pick", g.autoPick).put("checked", g.autoChecked)
+                .put("decided", g.autoDecided))
+            if (g.autoName.isNotEmpty()) put("auto_name", g.autoName)
+            if (g.pendingNames.isNotEmpty()) put("names", JSONObject(g.pendingNames))
         }
 
         fun proxyJson(p: Proxy) = JSONObject().apply {

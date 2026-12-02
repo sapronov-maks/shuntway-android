@@ -98,6 +98,7 @@ hev_socks5_session_run (HevSocks5Session *self)
     HevSocks5SessionData *data;
     const SwExit *exit;
     HevConfigServer *srv;
+    unsigned key;
     int res;
 
     LOG_D ("%p socks5 session run", self);
@@ -124,12 +125,14 @@ hev_socks5_session_run (HevSocks5Session *self)
     }
 
     srv = (HevConfigServer *)&exit->srv;
+    key = sw_exits_key ((struct sockaddr *)&data->sw_dst,
+                        data->sw_host[0] ? data->sw_host : NULL);
 
     res = hev_socks5_client_connect (HEV_SOCKS5_CLIENT (self), srv->addr,
                                      srv->port);
     if (res < 0) {
         LOG_I ("%p socks5 session connect", self);
-        sw_exits_report (exit, 0);
+        sw_exits_report (exit, 0, key);
         return;
     }
 
@@ -142,7 +145,7 @@ hev_socks5_session_run (HevSocks5Session *self)
                                srv->pass);
         if (res < 0) {
             LOG_I ("%p http session handshake", self);
-            sw_exits_report (exit, 0);
+            sw_exits_report (exit, 0, key);
             return;
         }
         if (hev_socks5_get_timeout (HEV_SOCKS5 (self)))
@@ -159,7 +162,7 @@ hev_socks5_session_run (HevSocks5Session *self)
                                            srv->pipeline);
         if (res < 0) {
             LOG_I ("%p socks5 session handshake", self);
-            sw_exits_report (exit, 0);
+            sw_exits_report (exit, 0, key);
             return;
         }
     }
@@ -168,7 +171,7 @@ hev_socks5_session_run (HevSocks5Session *self)
      * приложение отправило данные, а соединение закрылось без ответа — нет).
      * UDP через них не оценить — без отчёта. */
     if (!exit->late)
-        sw_exits_report (exit, 1);
+        sw_exits_report (exit, 1, key);
     else if (data->sw_proto == IPPROTO_TCP)
         data->sw_late = exit;
 
@@ -176,7 +179,7 @@ hev_socks5_session_run (HevSocks5Session *self)
     iface->splicer (self);
 
     if (data->sw_late && data->sw_up && !data->sw_up_eof)
-        sw_exits_report (data->sw_late, 0);
+        sw_exits_report (data->sw_late, 0, key);
     data->sw_late = NULL;
 }
 

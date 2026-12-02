@@ -123,7 +123,7 @@ tcp_splice_b (HevSocks5SessionTCP *self)
             hev_ring_buffer_write_finish (self->buffer, s);
             /* shuntway: сервер за Xray ответил — выход работает. */
             if (self->data.sw_late) {
-                sw_exits_report (self->data.sw_late, 1);
+                sw_exits_report (self->data.sw_late, 1, 0);
                 self->data.sw_late = NULL;
                 if (hev_socks5_get_timeout (HEV_SOCKS5 (self)))
                     hev_socks5_set_timeout (

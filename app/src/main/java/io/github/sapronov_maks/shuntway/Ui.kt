@@ -278,6 +278,9 @@ fun Activity.sheet(title: String, content: View, bottom: View? = null, top: View
             cornerRadii = FloatArray(8) { i -> if (i < 4) dpf(24f) else 0f }
         }
         pad(20, 12, 20, 24)
+        // Снятый с поля фокус (крестик поиска) уходит сюда, а не обратно в поле.
+        isFocusable = true
+        isFocusableInTouchMode = true
         addView(View(context).apply { background = shape(0xFF3A3E45.toInt(), 2) },
             LinearLayout.LayoutParams(dp(40), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
         addView(hbox {
@@ -310,4 +313,39 @@ fun Activity.sheet(title: String, content: View, bottom: View? = null, top: View
     d.setOnDismissListener { onDismiss() }
     d.show()
     return d
+}
+
+/**
+ * Поле поиска — одно на всё приложение (п. 21 и В13 отзыва 02.12): лупа слева; пока в поле фокус или текст —
+ * крестик справа: очищает поиск, снимает фокус и прячет клавиатуру. Фокус снимается и «Назад», и нажатием мимо поля
+ * ([MainActivity.dispatchTouchEvent]). onChange — на каждый ввод, onFocus — фокус появился или ушёл.
+ */
+fun Context.searchField(value: String, hint: String, bg: Int = C.SURFACE, onFocus: (Boolean) -> Unit = {},
+                        onChange: (String) -> Unit): EditText = field(value, hint).apply {
+    background = shape(bg, 12, C.BORDER)
+    compoundDrawablePadding = dp(10)
+    compoundDrawableTintList = ColorStateList.valueOf(C.MUTED)
+    fun icons() = setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_search, 0,
+        if (hasFocus() || text.isNotEmpty()) R.drawable.ic_close else 0, 0)
+    icons()
+    addTextChangedListener(object : android.text.TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        override fun afterTextChanged(e: android.text.Editable?) { icons(); onChange(e.toString()) }
+    })
+    setOnFocusChangeListener { _, has -> icons(); onFocus(has) }
+    // Нажатие на крестик (край поля справа, с запасом под палец).
+    @Suppress("ClickableViewAccessibility")
+    setOnTouchListener { v, ev ->
+        val close = compoundDrawablesRelative[2] ?: return@setOnTouchListener false
+        val hit = ev.x >= v.width - v.paddingEnd - close.intrinsicWidth - dp(12)
+        if (!hit) return@setOnTouchListener false
+        if (ev.action == android.view.MotionEvent.ACTION_UP) {
+            if (text.isNotEmpty()) setText("")
+            (context.getSystemService(android.view.inputmethod.InputMethodManager::class.java))
+                .hideSoftInputFromWindow(windowToken, 0)
+            clearFocus()
+        }
+        true
+    }
 }

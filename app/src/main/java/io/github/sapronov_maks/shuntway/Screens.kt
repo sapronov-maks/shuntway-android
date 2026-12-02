@@ -52,7 +52,7 @@ internal fun MainActivity.targetLabel(t: Target): String = when (t) {
     Target.Default -> if (settings.mode.viaVpn) "как все" else "не в VPN"
     Target.Direct -> "Напрямую"
     Target.Block -> "Блок"
-    Target.Vpn -> "VPN · " + (settings.exitTitle(settings.vpn) ?: "выход не выбран")
+    Target.Vpn -> if (settings.exitTitle(settings.vpn) != null) "Через VPN" else "VPN: выход не выбран"
     is Target.Via -> settings.exitTitle(t.proxyId) ?: "удалён"
 }
 
@@ -76,15 +76,16 @@ internal fun serverKey(k: ProxyKind): String = when (k) {
  * Проверка по кнопке (и используемых — при включении): HTTP/SOCKS5 — по 8 одновременно напрямую; серверы через
  * Xray (VLESS, подписки) — пачками по 40 одним временным Xray в `:check`, как «Проверить группу» на ПК.
  * Одинаковый сервер в разных разделах — один раз, итог — всем его копиям (п. 4 отзыва 02.12). Ход — на месте
- * (точки и строки, [refreshRows]), экран пересобирается один раз в конце; итог — «Проверено N, отвечают M».
+ * (точки и строки, [refreshRows]), в конце — числа фильтра и шапка ([refreshAfterCheck]); экран целиком не
+ * пересобирается ни на одной вкладке; итог — «Проверено N, отвечают M».
  */
-internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false, then: (() -> Unit)? = null) {
+internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false, light: Boolean = false, then: (() -> Unit)? = null) {
     val todo = list.filter { it.id !in checking && !it.gone }.distinctBy { it.id }
     if (todo.isEmpty()) { then?.invoke(); return }
     val copies = todo.groupBy { serverKey(it.kind) }
     val reps = copies.values.map { it.first() }
     checking += todo.map { it.id }
-    if (tab == MainActivity.Tab.HOME && form == null && rowRefs.isNotEmpty()) refreshRows() else render()
+    refreshRows()
     var left = reps.size
     var okCount = 0
     // Итоги копятся и сохраняются (файл + строки) не чаще раза в полсекунды, а не после каждого прокси.
@@ -111,7 +112,7 @@ internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false
         if (c != null && !c.ok && same.any { it.id in settings.uses() }) Journal.add(this, true, "Проверка: ${p.title} (${p.kind.typeName}) не ответил")
         if (--left == 0) {
             flush()
-            if (!isFinishing && form == null) render()
+            refreshAfterCheck()
             if (!quiet && todo.size > 1 && !isFinishing) toast("Проверено ${todo.size}, отвечают $okCount")
             then?.invoke()
         } else if (!flushAt) {
@@ -119,10 +120,11 @@ internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false
             ui.postDelayed({ if (flushAt) flush() }, 500)
         }
     }
-    val (viaXray, plain) = reps.partition { it.kind.core }
+    // Лёгкая (по сроку «Авто», после обновления подписки) — только подключение к серверу, без Xray (В19).
+    val (viaXray, plain) = reps.partition { it.kind.core && !(light && Checker.lightable(it)) }
     if (plain.isNotEmpty()) {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
-        plain.forEach { p -> pool.execute { result(p, Checker.check(this, p)) } }
+        plain.forEach { p -> pool.execute { result(p, if (light) Checker.light(p) else Checker.check(this, p)) } }
         pool.shutdown()
     }
     if (viaXray.isNotEmpty()) Thread {
@@ -136,78 +138,105 @@ internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false
 
 // ---------- Правила ----------
 
-internal fun MainActivity.rulesView(): View = page {
+/**
+ * «Правила». Переключатель «Приложения / Сайты», поиск и фильтр закреплены сверху (как шапка «Выходов», п. 10 — для
+ * всего приложения): длинный список листается, поиск всегда под рукой.
+ */
+internal fun MainActivity.rulesView(): View {
     val s = settings
-    addView(title("Правила"))
     val appCount = s.apps.count { it.target != Target.Default }
-    addView(segmented(listOf("Приложения · $appCount", "Сайты · ${s.sites.size}"), if (rulesSites) 1 else 0) { i ->
-        rulesSites = i == 1; render()
-    })
-    if (rulesSites) sitesBlock(this) else appsBlock(this)
+    val list = vbox()
+    pinned = vbox(10) {
+        addView(segmented(listOf("Приложения · $appCount", "Сайты · ${s.sites.size}"), if (rulesSites) 1 else 0) { i ->
+            rulesSites = i == 1; render()
+        })
+        if (rulesSites) addView(soft("Сайт или IP", R.drawable.ic_plus) { siteSheet(null) })
+        else appsTop(this, list)
+    }
+    // Без заголовка «Правила»: закреплённая шапка над ним выглядела оторванной (раздел и так назван внизу).
+    return page {
+        if (rulesSites) sitesBlock(this) else {
+            addView(card { addView(list) })
+            addView(text(when (s.mode) {
+                Mode.ALL_VPN -> "Режим «${s.mode.title}»: правила сейчас не действуют — весь телефон идёт через выход VPN."
+                Mode.ALL -> "Остальные приложения — через ${s.exitTitle(s.vpn) ?: "выход VPN"} (режим «${s.mode.title}»). " +
+                    "Правило сайта главнее правила приложения."
+                Mode.SELECTED -> "Режим «${s.mode.title}»: в VPN только приложения с прокси или «Через VPN» (общий выход — " +
+                    "${s.exitTitle(s.vpn) ?: "не выбран"}). Правило сайта главнее правила приложения."
+            }, 12f, if (s.mode.rules) C.MUTED else C.WARN_SOFT))
+        }
+    }
 }
 
-private fun MainActivity.appsBlock(box: LinearLayout) = with(box) {
-    val s = settings
-    val search = field(appsQuery, "Поиск").apply {
-        setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
-        compoundDrawablePadding = dp(10)
-        compoundDrawableTintList = android.content.res.ColorStateList.valueOf(C.MUTED)
-        background = shape(C.SURFACE, 12, C.BORDER)
+/**
+ * Три приложения, как только нажали на поиск (п. 12, В12 отзыва 02.12) — пусто не бывает: кому недавно меняли
+ * правило → самые активные по журналу соединений (если он ведётся или вкладка была открыта) → недавно установленные
+ * и обновлённые.
+ */
+private fun MainActivity.quickApps(): List<String> {
+    val all = Apps.all(this)
+    val out = LinkedHashSet<String>()
+    RecentRules.top(this, 3).forEach { out += it }
+    if (out.size < 3) {
+        val byLabel = all.associate { it.label to it.pkg }
+        val counts = HashMap<String, Int>()
+        val rows = control.drain(0)?.optJSONArray("rows")
+        if (rows != null) for (i in 0 until rows.length()) byLabel[rows.getJSONObject(i).optString("a")]?.let { counts.merge(it, 1, Int::plus) }
+        connRows.forEach { r -> byLabel[r.optString("a")]?.let { counts.merge(it, 1, Int::plus) } }
+        counts.entries.sortedByDescending { it.value }.forEach { if (out.size < 3) out += it.key }
     }
-    addView(search)
+    if (out.size < 3) Apps.newest(this).forEach { if (out.size < 3) out += it }
+    return out.take(3)
+}
+
+/** Поиск и «С правилами / Все» (в закреплённой шапке) и наполнение списка приложений. */
+private fun MainActivity.appsTop(box: LinearLayout, list: LinearLayout) = with(box) {
+    val s = settings
     val ruled = s.apps.filter { it.target != Target.Default }
-    val recent = RecentRules.top(this@appsBlock, 3)
-    addView(hbox(8) {
-        addView(chip("С правилами · ${ruled.size}", !appsAll) { appsAll = false; render() })
-        addView(chip("Все · ${Apps.all(this@appsBlock).size}", appsAll) { appsAll = true; render() })
-    })
-    val list = vbox()
-    addView(card { addView(list) })
+    lateinit var search: android.widget.EditText
+    fun head(t: String) = text(t, 12f, C.MUTED, bold = true).apply {
+        setBackgroundColor(C.SURFACE2)
+        setPadding(dp(14), dp(10), dp(14), dp(6))
+    }
     fun fill() {
         list.removeAllViews()
         val q = appsQuery.trim().lowercase()
-        // Нажали на поиск, ещё ничего не ввели — сразу 3 последних, кому меняли правило (п. 12 отзыва 02.12).
-        if (q.isEmpty() && search.hasFocus() && recent.isNotEmpty()) {
-            list.addView(text("Недавние", 12f, C.MUTED, bold = true).apply {
-                setBackgroundColor(C.SURFACE2)
-                setPadding(dp(14), dp(10), dp(14), dp(6))
-            })
-            recent.forEach { pkg ->
+        // Нажали на поиск, ещё ничего не ввели — сверху 3 приложения; обычный список — под ними, а не вместо
+        // (В16: назначенные не пропадают из вида).
+        val quick = if (q.isEmpty() && search.hasFocus()) quickApps() else emptyList()
+        if (quick.isNotEmpty()) {
+            list.addView(head("Недавние"))
+            quick.forEach { pkg ->
                 list.addView(divider())
-                list.addView(appRow(pkg, Apps.label(this@appsBlock, pkg)))
+                list.addView(appRow(pkg, Apps.label(this@appsTop, pkg)))
             }
-            return
+            list.addView(divider())
+            list.addView(head(if (appsAll) "Все" else "С правилами"))
         }
-        val items = (if (appsAll || q.isNotEmpty()) Apps.all(this@appsBlock).map { it.pkg }
+        val items = (if (appsAll || q.isNotEmpty()) Apps.all(this@appsTop).map { it.pkg }
             else ruled.map { it.pkg }).let { pk ->
             (pk + if (q.isNotEmpty()) ruled.map { it.pkg } else emptyList()).distinct()
-        }.map { it to Apps.label(this@appsBlock, it) }
+        }.map { it to Apps.label(this@appsTop, it) }
             .filter { (pkg, label) -> q.isEmpty() || label.lowercase().contains(q) || pkg.contains(q) }
             .sortedWith(compareBy({ settings.appTarget(it.first) == Target.Default }, { it.second.lowercase() }))
         if (items.isEmpty()) {
+            if (quick.isNotEmpty()) list.addView(divider())
             list.addView(text(if (appsAll || q.isNotEmpty()) "Ничего не найдено" else
                 "Правил пока нет. Нажмите «Все» и выберите приложение.", 14f, C.MUTED).apply { pad(14, 14) })
             return
         }
         items.take(300).forEachIndexed { i, (pkg, label) ->
-            if (i > 0) list.addView(divider())
+            if (i > 0 || quick.isNotEmpty()) list.addView(divider())
             list.addView(appRow(pkg, label))
         }
     }
-    fill()
-    search.setOnFocusChangeListener { _, _ -> fill() }
-    search.addTextChangedListener(object : TextWatcher {
-        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-        override fun afterTextChanged(e: Editable?) { appsQuery = e.toString(); fill() }
+    search = searchField(appsQuery, "Поиск приложения", onFocus = { fill() }) { appsQuery = it; fill() }
+    addView(search)
+    addView(hbox(8) {
+        addView(chip("С правилами · ${ruled.size}", !appsAll) { appsAll = false; render() })
+        addView(chip("Все · ${Apps.all(this@appsTop).size}", appsAll) { appsAll = true; render() })
     })
-    addView(text(when (s.mode) {
-        Mode.ALL_VPN -> "Режим «${s.mode.title}»: правила сейчас не действуют — весь телефон идёт через выход VPN."
-        Mode.ALL -> "Остальные приложения — через ${s.exitTitle(s.vpn) ?: "выход VPN"} (режим «${s.mode.title}»). " +
-            "Правило сайта главнее правила приложения."
-        Mode.SELECTED -> "Режим «${s.mode.title}»: в VPN только приложения с прокси или «Через VPN» (общий выход — " +
-            "${s.exitTitle(s.vpn) ?: "не выбран"}). Правило сайта главнее правила приложения."
-    }, 12f, if (s.mode.rules) C.MUTED else C.WARN_SOFT))
+    fill()
 }
 
 private fun MainActivity.appRow(pkg: String, label: String): View = row({ appExit(pkg, label) }) {
@@ -223,22 +252,22 @@ private fun MainActivity.appRow(pkg: String, label: String): View = row({ appExi
 
 /** Выход приложения; после выбора поиск очищается, клавиатура прячется (п. 21 отзыва 02.12). */
 private fun MainActivity.appExit(pkg: String, label: String) {
-    exitPicker(label, settings.appTarget(pkg), withDefault = true) { t ->
+    val old = settings.appTarget(pkg)
+    exitPicker(label, old, withDefault = true) { t ->
         save(settings.withApp(pkg, t))
-        RecentRules.add(this, pkg)
-        Usage.addTarget(this, t)
-        appsQuery = ""
-        currentFocus?.let { f ->
-            getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(f.windowToken, 0)
-            f.clearFocus()
+        // В «Недавние» — только если правило правда поменялось (выбрали то же — нет).
+        if (t != old) {
+            RecentRules.add(this, pkg)
+            Usage.addTarget(this, t)
         }
+        appsQuery = ""
+        hideKeyboard()
         render()
     }
 }
 
 private fun MainActivity.sitesBlock(box: LinearLayout) = with(box) {
     val s = settings
-    addView(soft("Сайт или IP", R.drawable.ic_plus) { siteSheet(null) })
     if (s.sites.isEmpty()) {
         addView(text("Правил сайтов нет. Пример: youtube.com → NL, gosuslugi.ru → напрямую.", 14f, C.MUTED))
     } else addView(card {
@@ -290,8 +319,21 @@ private val connTick = object : Runnable {
             if (list == null || wasEmpty) a.render()
             else {
                 // Только новые строки сверху (а не весь экран заново): 200 карточек раз в секунду — дорого.
+                // Пролистали вниз — то, что читаете, не уезжает: прокрутка сдвигается на высоту новых строк.
+                val sv = generateSequence(list.parent) { it.parent }.filterIsInstance<android.widget.ScrollView>().firstOrNull()
+                val before = list.height
                 for (i in fresh.length() - 1 downTo 0) list.addView(a.connRow(fresh.getJSONObject(i)), 0)
                 while (list.childCount > CONN_MAX) list.removeViewAt(list.childCount - 1)
+                if (sv != null && sv.scrollY > 0) {
+                    val y = sv.scrollY
+                    sv.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                        override fun onPreDraw(): Boolean {
+                            sv.viewTreeObserver.removeOnPreDrawListener(this)
+                            sv.scrollTo(0, y + (list.height - before).coerceAtLeast(0))
+                            return true
+                        }
+                    })
+                }
             }
         }
         a.ui.postDelayed(this, 1000)
@@ -312,7 +354,8 @@ internal fun MainActivity.connectionsView(): View {
         connTick.act = this
         ui.postDelayed(connTick, 1000)
     }
-    return page {
+    // Название, пауза и что собирается — закреплены сверху (как шапка «Выходов»), листается только список.
+    pinned = vbox(6) {
         addView(hbox(8) {
             addView(title("Соединения"), lp(0, WRAP_CONTENT, 1f))
             addView(iconButton(if (connPaused) R.drawable.ic_play else R.drawable.ic_pause, if (connPaused) "Продолжить" else "Пауза") {
@@ -329,6 +372,8 @@ internal fun MainActivity.connectionsView(): View {
                 else -> "Собираются, только пока экран открыт. Чтобы видеть всё — «Настройки» → «Журнал соединений»"
             }, 12f, C.MUTED), lp(0, WRAP_CONTENT, 1f))
         })
+    }
+    return page {
         if (connRows.isEmpty() && on) addView(text("Пока ничего. Откройте любое приложение, которое идёт через VPN.", 14f, C.MUTED))
         addView(vbox(8) {
             tag = CONN_LIST
@@ -359,9 +404,118 @@ private fun MainActivity.connRow(r: JSONObject): View = vbox(4) {
 
 // ---------- Настройки ----------
 
+/**
+ * Ход проверки и скачивания обновления — только строка под версией (раньше каждый процент пересобирал весь экран —
+ * «мерцает на каждом проценте», отзыв 02.12). Найденная версия и так видна зелёной строкой — её не повторять.
+ */
+internal fun MainActivity.setUpdateStatus(msg: String) {
+    updateStatus = msg
+    val line = updLine ?: return
+    if (!line.isAttachedToWindow) return
+    val pending = Updater.pending(this) != null
+    line.text = if (pending && msg.startsWith("Доступна версия")) lastCheckText() else msg
+}
+
+/** Что «Настройки» показывают о службе VPN: Xray (запущен / нет / ещё не известно), «Постоянный VPN» и блокировка без VPN. */
+internal fun MainActivity.settingsStateSig(): String =
+    control.state().let { st ->
+        "${vpnOn()}|${st?.let { if (it.has("xray")) it.optBoolean("xray") else null }}|${AlwaysOn.known(this)}|" +
+            "${st?.optBoolean("always_on")}|${st?.optBoolean("lockdown")}"
+    }
+
+/** «?» у экономии батареи: что перестанет работать само и что работает как обычно. */
+private fun MainActivity.ecoHelp() {
+    var dialog: android.app.Dialog? = null
+    val box = vbox(8) {
+        addView(text("Само приложение ничего не делает: работает только VPN и то, что вы нажимаете.", 14f, C.TEXT))
+        addView(text("Перестанет работать само", 12f, C.MUTED, bold = true).apply { setPadding(0, dp(4), 0, 0) })
+        listOf("обновление подписок — только кнопкой ⟳", "проверка серверов после обновления подписки",
+            "«Авто»: замирает на текущем сервере — без проверок (и при включении VPN) и без ухода с упавшего",
+            "подсказка «прокси не отвечает» — узнать можно ⟳",
+            "«Проверять и во сне»", "уведомление «VPN выключился»",
+            "журнал соединений", "поиск новой версии — только кнопкой «Проверить»").forEach { s ->
+            addView(hbox(8) {
+                addView(text("—", 14f, C.WARN))
+                addView(text(s, 14f, C.TEXT), lp(0, WRAP_CONTENT, 1f))
+            })
+        }
+        addView(text("Работает как обычно", 12f, C.MUTED, bold = true).apply { setPadding(0, dp(4), 0, 0) })
+        addView(text("VPN и правила; всё, что нажимаете сами (⟳, «Проверить все»): упал сервер «Авто» — ⟳ у группы " +
+            "выберет живой.", 14f, C.TEXT))
+        addView(text("Выключите экономию — вернутся прежние настройки. Включите одну из них сами — экономия выключится.", 13f, C.MUTED))
+    }
+    dialog = sheet("Экономия батареи", box, bottom = primary("Понятно") { dialog?.dismiss() })
+}
+
+/** Включить / выключить экономию батареи — с подтверждением. */
+private fun MainActivity.ecoToggle() {
+    if (settings.ecoOn) confirm("Выключить экономию батареи?", "Вернутся настройки, что были до экономии: обновление " +
+        "подписок, проверка «Авто» по расписанию, уведомление «VPN выключился» и остальное.", "Выключить") {
+        save(settings.withoutEco())
+        render()
+    } else confirm("Включить экономию батареи?", "Подписки будут обновляться только кнопкой ⟳; «Авто» замрёт на " +
+        "текущем сервере — без проверок и без ухода с упавшего; не будет уведомления «VPN выключился» и журнала " +
+        "соединений. VPN и правила работают как обычно.", "Включить") {
+        save(settings.withEco())
+        render()
+    }
+}
+
+/** Настройки тихого уведомления VPN в Android (канала ещё нет — VPN не включали — уведомления приложения целиком). */
+private fun MainActivity.openNotifySettings() {
+    val nm = getSystemService(android.app.NotificationManager::class.java)
+    val i = if (nm.getNotificationChannel(TunnelService.CHANNEL_QUIET) != null)
+        android.content.Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, TunnelService.CHANNEL_QUIET)
+    else android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+    runCatching { startActivity(i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)) }
+        .onFailure { toast("Откройте: Настройки → Уведомления → Shuntway") }
+}
+
 internal fun MainActivity.settingsView(): View = page {
     addView(title("Настройки"))
-    val xrayOn = control.state()?.optBoolean("xray") == true
+    val st = control.state()
+    if (st != null && st.has("always_on")) AlwaysOn.set(this@settingsView, st.optBoolean("always_on"), st.optBoolean("lockdown"))
+    settingsSig = settingsStateSig()
+    // VPN включён, а связи со службой ещё нет — не «не запущен», а «узнаю…» (В6: Xray работал, а написано «не запущен»).
+    val xray: Boolean? = when {
+        !vpnOn() -> false
+        st == null || !st.has("xray") -> null
+        else -> st.optBoolean("xray")
+    }
+
+    // Экономия батареи (02.12): только здесь; включена — пока все её настройки экономные.
+    val eco = settings.ecoOn
+    val ecoTag = if (eco) " Выключено экономией батареи." else ""
+    addView(section("Экономия батареи"))
+    addView(card {
+        addView(hbox(12) {
+            gravity = Gravity.TOP
+            pad(14, 12)
+            background = pressable(if (eco) shape(C.OK_BG, 0) else android.graphics.drawable.ColorDrawable(0), 0)
+            contentDescription = "Экономия батареи, " + if (eco) "включена" else "выключена"
+            addView(vbox(3) {
+                addView(hbox(8) {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(text("Экономия батареи", 15f, bold = true))
+                    addView(text("?", 12f, C.MUTED, bold = true).apply {
+                        gravity = Gravity.CENTER
+                        background = shape(0, 11, C.RING_OFF, 2)
+                        contentDescription = "Что делает экономия батареи"
+                        setOnClickListener { ecoHelp() }
+                    }, LinearLayout.LayoutParams(dp(22), dp(22)))
+                })
+                addView(text(if (eco) "Включена: подписки — только кнопкой ⟳, «Авто» замерло на текущем сервере, без уведомления " +
+                    "«VPN выключился», журнала соединений и поиска новой версии. VPN и правила — как обычно."
+                    else "Приложение не будет делать ничего само, кроме VPN. Нажмите — спросит подтверждение.", 12f, C.MUTED))
+            }, lp(0, WRAP_CONTENT, 1f))
+            addView(FrameLayout(context).apply {
+                background = if (eco) shape(C.ACCENT, 6) else shape(0, 6, C.RING_OFF, 2)
+                if (eco) addView(icon(R.drawable.ic_check, C.ON_ACCENT, 16), FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+            }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { topMargin = dp(1) })
+            setOnClickListener { ecoToggle() }
+        })
+    })
 
     addView(section("Защита от утечек"))
     addView(card {
@@ -369,35 +523,62 @@ internal fun MainActivity.settingsView(): View = page {
         addView(row({ openVpnSettings() }) {
             addView(vbox(3) {
                 addView(hbox(8) {
-                    addView(text("Постоянный VPN", 15f, bold = true))
+                    addView(text("Настройка Android «Постоянный VPN»", 15f, bold = true), lp(0, WRAP_CONTENT, 1f))
                     addView(when (always) {
-                        true -> pill("включён", C.OK_TEXT, C.OK_BG, 12f)
-                        false -> pill("выключен", C.WARN, C.WARN_BG, 12f)
+                        true -> pill("включена", C.OK_TEXT, C.OK_BG, 12f)
+                        false -> pill("не включена", C.WARN, C.WARN_BG, 12f)
                         null -> pill("узнаем при включении VPN", C.CHIP_TEXT, C.CHIP, 12f)
                     })
                 })
                 addView(text(when (always) {
-                    true -> "Android включает VPN сам, и после перезагрузки телефона. " +
-                        if (AlwaysOn.lockdown(this@settingsView)) "«Блокировать без VPN» включено: если VPN закроется, интернета нет — мимо ничего не уйдёт."
-                        else "«Блокировать без VPN» выключено: если VPN закроется, интернет пойдёт напрямую."
-                    else -> "С ним Android включает VPN сам, и после перезагрузки. Нажмите → ⚙ у Shuntway → «Постоянный VPN». " +
-                        "Там же «Блокировать без VPN»: если VPN закроется, интернет не пойдёт мимо него."
+                    true -> "Android включает VPN сам, и после перезагрузки телефона."
+                    else -> "С ним Android включает VPN сам, и после перезагрузки. Нажмите → ⚙ у Shuntway → «Постоянный VPN»."
                 }, 12f, C.MUTED))
             }, lp(0, WRAP_CONTENT, 1f))
             addView(icon(R.drawable.ic_external, 0xFF6E747C.toInt(), 18))
         })
+        addView(divider())
+        // Меняет только Android (приложению эту настройку менять нельзя): отметка — как там сейчас, нажатие — туда.
+        addView(checkRow("Блокировать соединения без VPN",
+            if (always != true) "Настройка Android, включается после «Постоянного VPN». С ней, если VPN выключится, " +
+                "напрямую не уйдёт ничего — но и интернета не будет, пока не включите. Нажмите → ⚙ у Shuntway."
+            else "Настройка Android. VPN выключился — напрямую не уйдёт ничего, но и интернета не будет, пока не " +
+                "включите. Happ при ней не включится. Нажмите → ⚙ у Shuntway.",
+            always == true && AlwaysOn.lockdown(this@settingsView), warnOn = false) { openVpnSettings() }.apply { pad(14, 10) })
+        addView(divider())
+        addView(checkRow("Сообщать, если VPN выключился сам",
+            "Если Android закроет VPN (сам он его не включит), придёт уведомление — нажатие включит снова. Смотрит раз в " +
+                "15 минут, пока телефон не спит, без пробуждений.$ecoTag",
+            settings.notifyDown, warnOn = false) {
+            save(settings.copy(notifyDown = !settings.notifyDown))
+            if (vpnOn()) TunnelService.start(this@settingsView)
+            render()
+        }.apply { pad(14, 10) })
     })
 
     addView(section("Значок"))
     addView(card {
         addView(checkRow("Значок VPN в шторке",
-            "Уведомление «VPN включён» со значком. Выключено — без него (значок-ключ VPN Android показывает сам).",
+            if (settings.notifyIcon) "Уведомление «VPN включён» со значком в строке состояния."
+            else "Тихое уведомление внизу шторки. Убрать его приложение не может: Android требует его у работающего VPN.",
             settings.notifyIcon) {
+            // Служба перевыпускает уведомление сразу (save → перечитать настройки), выключать VPN не нужно.
             val on = !settings.notifyIcon
             if (on) askNotifications()
             save(settings.copy(notifyIcon = on))
             render()
         }.apply { pad(14, 10) })
+        // В2 отзыва 02.12: «эту шторку нельзя отключить» — совсем скрыть можно только в Android, туда и ведём.
+        if (!settings.notifyIcon) {
+            addView(divider())
+            addView(row({ openNotifySettings() }) {
+                addView(vbox(2) {
+                    addView(text("Скрыть уведомление совсем", 15f, bold = true))
+                    addView(text("Откроются настройки уведомления в Android: выключите его там. VPN продолжит работать.", 12f, C.MUTED))
+                }, lp(0, WRAP_CONTENT, 1f))
+                addView(icon(R.drawable.ic_external, 0xFF6E747C.toInt(), 18))
+            })
+        }
     })
 
     addView(section("Соединения"))
@@ -405,9 +586,23 @@ internal fun MainActivity.settingsView(): View = page {
         addView(checkRow("Вести журнал соединений",
             "Пока VPN включён, запоминаются последние 500 соединений: какое приложение, куда, через какой выход — видно в " +
                 "«Соединениях», даже если экран был закрыт. Выключено — собираются, только пока экран открыт. " +
-                "Немного расходует батарею.",
+                "Немного расходует батарею.$ecoTag",
             settings.connLog, warnOn = false) {
             save(settings.copy(connLog = !settings.connLog))
+            render()
+        }.apply { pad(14, 10) })
+    })
+
+    // В19: проверки «Авто» и обновление подписок идут только пока VPN включён; во сне — только если разрешено.
+    addView(section("Проверки и подписки"))
+    addView(card {
+        addView(checkRow("Проверять и во сне",
+            if (settings.sleepWork) "Android будит телефон к сроку проверки «Авто» или обновления подписки (не чаще " +
+                "примерно раза в 15 минут). Немного расходует батарею."
+            else "Пока телефон спит, проверки и обновления ждут: сделаются, когда он проснётся сам (экран, звонок). " +
+                "Лишних пробуждений нет. Упавший сервер «Авто» сменит и во сне — при первой же неудачной попытке соединения.$ecoTag",
+            settings.sleepWork, warnOn = false) {
+            save(settings.copy(sleepWork = !settings.sleepWork))
             render()
         }.apply { pad(14, 10) })
     })
@@ -419,8 +614,11 @@ internal fun MainActivity.settingsView(): View = page {
                 addView(text("Xray", 15f, bold = true))
                 addView(text("Запускается, только пока нужен VLESS", 12f, C.MUTED))
             }, lp(0, WRAP_CONTENT, 1f))
-            addView(pill(if (xrayOn) "запущен" else "не запущен", if (xrayOn) C.OK_TEXT else C.CHIP_TEXT,
-                if (xrayOn) C.OK_BG else C.CHIP, 12f))
+            addView(when (xray) {
+                true -> pill("запущен", C.OK_TEXT, C.OK_BG, 12f)
+                false -> pill("не запущен", C.CHIP_TEXT, C.CHIP, 12f)
+                null -> pill("узнаю…", C.CHIP_TEXT, C.CHIP, 12f)
+            })
         })
         addView(divider())
         addView(row(null) {
@@ -453,14 +651,23 @@ internal fun MainActivity.settingsView(): View = page {
                 addView(text("Версия ${BuildConfig.VERSION_NAME}", 15f))
                 // Найденная версия и так видна строкой ниже (зелёным, с «Обновить») — здесь не повторять.
                 val status = updateStatus?.takeUnless { upd != null && it.startsWith("Доступна версия") }
-                addView(text(status ?: lastCheckText(), 12f, C.MUTED))
+                addView(text(status ?: lastCheckText(), 12f, C.MUTED).also { updLine = it })
             }, lp(0, WRAP_CONTENT, 1f))
             addView(plain("Проверить") {
-                updateStatus = "Проверка…"
-                render()
-                Updater.checkNow(this@settingsView) { msg -> updateStatus = msg; render() }
+                setUpdateStatus("Проверка…")
+                Updater.checkNow(this@settingsView) { msg ->
+                    // Нашлась новая версия или пропала — появляется/уходит строка «Обновить»: перерисовка один раз.
+                    if ((Updater.pending(this@settingsView) != null) != (upd != null)) { updateStatus = msg; render() }
+                    else setUpdateStatus(msg)
+                }
             })
         })
+        addView(divider())
+        addView(checkRow("Искать новую версию", "Раз в сутки, когда открываете приложение. Кнопка «Проверить» — всегда.$ecoTag",
+            settings.updateCheck, warnOn = false) {
+            save(settings.copy(updateCheck = !settings.updateCheck), reload = false)
+            render()
+        }.apply { pad(14, 10) })
         if (upd != null) {
             addView(divider())
             addView(row(null) {
@@ -469,14 +676,14 @@ internal fun MainActivity.settingsView(): View = page {
                     if (upd.notes.isNotBlank()) addView(text(upd.notes.trim(), 12f, C.MUTED, lines = 4))
                 }, lp(0, WRAP_CONTENT, 1f))
                 addView(primary("Обновить") {
-                    Updater.install(this@settingsView, upd) { msg -> updateStatus = msg; render() }
+                    Updater.install(this@settingsView, upd) { msg -> setUpdateStatus(msg) }
                 }.apply { setPadding(dp(16), 0, dp(16), 0) }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)))
             })
         }
     })
-    addView(text("Новая версия ищется раз в сутки, когда открываете приложение, или кнопкой «Проверить». " +
-        "Ставится только кнопкой «Обновить», прокси и настройки сохраняются. Других фоновых дел нет: " +
-        "прокси проверяются только кнопкой и при включении или «Переключить», соединения не держатся, пока нет трафика.", 12f, C.MUTED))
+    addView(text("Новая версия ставится только кнопкой «Обновить», прокси и настройки сохраняются. Других фоновых дел " +
+        "нет, кроме тех, что заданы у подписок и «Авто» групп (только пока VPN включён); соединения не держатся, " +
+        "пока нет трафика.", 12f, C.MUTED))
 
     // Как на ПК: «Поддержать» и нижняя строка с версией и ссылкой на GitHub.
     // Как на ПК: «Поддержать проект» — текст и кнопка «Поддержать…» (страница в браузере).
@@ -517,7 +724,8 @@ private fun MainActivity.lastCheckText(): String {
 private fun MainActivity.backupMenu() {
     android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
         .setTitle("Копия настроек")
-        .setMessage("В файле — прокси с паролями открытым текстом. Храните его как пароль.")
+        .setMessage("В файле — прокси с паролями и ссылки подписок открытым текстом: храните его как пароль. Серверы подписок " +
+                "в файл не пишутся — после загрузки скачаются заново, свои названия групп и «Авто» сохранятся.")
         .setPositiveButton("Сохранить в файл") { _, _ ->
             @Suppress("DEPRECATION")
             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
@@ -606,11 +814,12 @@ internal fun MainActivity.firstRunView(): View = vbox {
         addView(step("1", true, "Разрешить VPN", "Кнопка внизу. Android спросит «Запрос на подключение» — нажмите «OK». Один раз."))
         addView(step("2", false, "Добавить прокси", "«Выходы» → «Добавить прокси»: ссылки или строки, по одной в строке."))
         addView(step("3", false, "Включить", "Нажмите на прокси — он станет выходом, — затем «Выключено» вверху, чтобы включить."))
-        addView(text("Одновременно на Android работает один VPN: пока включён ${getString(R.string.app_name)}, другой (например, Happ) " +
-            "выключается. Удалять его не нужно.", 13f, C.WARN_SOFT).apply { background = shape(C.WARN_BG, 12, C.WARN_LINE); pad(14, 12) })
     }), lp(MATCH_PARENT, 0, 1f))
-    addView(vbox(6) {
+    addView(vbox(8) {
         pad(24, 8, 24, 20)
+        // Подсказка про второй VPN — над кнопкой, всегда на виду (в прокрутке она уходила под кнопку и срезалась).
+        addView(text("Одновременно на Android работает один VPN: пока включён ${getString(R.string.app_name)}, другой (например, Happ) " +
+            "выключается. Удалять его не нужно.", 13f, C.WARN_SOFT).apply { background = shape(C.WARN_BG, 12, C.WARN_LINE); pad(14, 10) })
         addView(primary("Разрешить VPN") {
             form = null
             val ask = android.net.VpnService.prepare(this@firstRunView)

@@ -6,6 +6,10 @@
     <!-- Тип фоновой службы для VPN-приложений (Android 14+). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Android 17: прокси и подписки в локальной сети (192.168.x, 10.x); спрашивается, только если такие есть. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- «Проверять и во сне»: телефон не засыпает, пока идёт проверка или обновление подписки (не дольше 3 мин). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Обновление кнопкой из выпусков GitHub (Updater). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Список приложений телефона — для правил «приложение → выход». -->
@@ -14,8 +18,10 @@
         xmlns:tools="http://schemas.android.com/tools"
         tools:ignore="QueryAllPackagesPermission" />
 
+    <!-- usesCleartextTraffic: подписка по http:// (как на ПК); обновления приложения — только https. -->
     <application
         android:allowBackup="false"
+        android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -55,5 +61,25 @@
         <receiver
             android:name=".InstallReceiver"
             android:exported="false" />
+
+        <!-- Срок обновления подписки или проверки «Авто» — в службе VPN (её процесс). -->
+        <receiver
+            android:name=".WorkReceiver"
+            android:exported="false"
+            android:process=":vpn" />
+
+        <receiver
+            android:name=".DownReceiver"
+            android:exported="false"
+            android:process=":vpn" />
+
+        <!-- Приложение обновилось: VPN был включён — включить снова (Android закрывает его при установке). -->
+        <receiver
+            android:name=".ReplacedReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

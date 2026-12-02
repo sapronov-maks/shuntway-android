@@ -15,7 +15,7 @@ object Native {
     const val EXIT_HTTP = 2
     /** SOCKS5 без UDP (UDP — блок). */
     const val EXIT_SOCKS5_TCP = 3
-    /** «Авто» — указатель на группу кандидатов ([setAuto]); при сбоях C сам переходит к следующему. */
+    /** «Авто» — указатель на группу кандидатов ([setAuto]); при сбоях — подозрение ([suspect]), переход — по итогу. */
     const val EXIT_AUTO = 4
     /** Флаг к виду: выход — вход Xray (отвечает на рукопожатие сразу; «отвечает ли» — по ответу сервера). */
     const val EXIT_LATE = 0x100
@@ -50,6 +50,19 @@ object Native {
 
     /** Экран «Соединения» открыт: каждое соединение — через [route] (для списка). */
     @JvmStatic external fun setWatch(on: Boolean)
+
+    /** Уход «Авто» с упавшего сервера (с контрольной проверкой) — вкл/выкл. */
+    @JvmStatic external fun autoFailover(idx: Int, on: Boolean)
+    /** Экономия батареи: пересылка не ведёт счёт неудач (и меток сайтов) — только передаёт трафик. */
+    @JvmStatic external fun setEco(on: Boolean)
+    /** Итог контрольной проверки сервера [id] группы [idx]: dead — дальше по списку, иначе сайты «прощены». */
+    @JvmStatic external fun autoVerdict(idx: Int, id: Int, dead: Boolean)
+
+    /** Из C (поток «sw-event»): у «Авто» группы [idx] три неудачи подряд на сервере [id] — проверить его. */
+    @JvmStatic
+    fun suspect(idx: Int, id: Int) {
+        TunnelService.current?.suspect(idx, id) ?: autoVerdict(idx, id, false)
+    }
 
     /** Неудачи подряд по каждому выходу (сбрасываются успешным подключением). */
     @JvmStatic external fun fails(): IntArray

@@ -38,7 +38,8 @@ internal fun MainActivity.option(title: String, note: String, warn: Boolean, on:
         addView(radio(on))
         addView(vbox(2) {
             addView(text(title, 15f, bold = true, lines = 1))
-            addView(text(note, 12f, if (warn) C.WARN else C.MUTED, lines = 1))
+            // До двух строк: подпись не обрезается ни при каком размере шрифта (п. 11 отзыва 2).
+            addView(text(note, 12f, if (warn) C.WARN else C.MUTED, lines = 2))
         }, lp(0, WRAP_CONTENT, 1f))
         setOnClickListener { pick() }
     }
@@ -60,101 +61,58 @@ private fun MainActivity.proxyNote(p: Proxy): String {
 }
 
 /**
- * Выбор выхода. withDefault — «По умолчанию» (для приложений), proxiesOnly — только прокси (выход VPN),
- * иначе ещё «Напрямую» и «Блок». Прокси много — сверху поиск (имя, адрес, IP, страна) и группы,
- * текущий выход — первым: длинный список листать не нужно.
+ * Выбор выхода (В14, В15 отзыва 02.12). Сверху — что делать без прокси: withDefault — «Без правила» (для
+ * приложений: ничего не менять, как остальные), «Через VPN», «Напрямую», «Блок»; proxiesOnly — только прокси. Ниже —
+ * тот же список, что на «Выходах» ([pickRows]): часто используемые, назначенные, подписки, группы с «Авто»,
+ * сворачивание. Прокси много — поиск и прокрутка групп сверху.
  */
 internal fun MainActivity.exitPicker(title: String, current: Target?, withDefault: Boolean = false,
                                      proxiesOnly: Boolean = false, onPick: (Target) -> Unit) {
     var dialog: android.app.Dialog? = null
     fun pick(t: Target) { dialog?.dismiss(); onPick(t) }
-    val all = settings.proxies
+    val s = settings
+    val all = s.proxies
     val many = all.size > PICKER_SEARCH_FROM
-    val cur = (current as? Target.Via)?.let { settings.proxy(it.proxyId) }
+    val curId = (current as? Target.Via)?.proxyId
     var query = ""
     var groupId: String? = null
+    val opts = vbox()
+    val rows = vbox()
     val list = vbox {
         background = shape(C.BG, 14, C.BORDER)
         clipToOutline = true
-    }
-
-    fun proxyOption(p: Proxy) = option(p.title, proxyNote(p), p.kind is ProxyKind.Http || p.check?.ok == false,
-        cur?.id == p.id) { pick(Target.Via(p.id)) }
-
-    fun matches(p: Proxy, q: String): Boolean {
-        if (q.isEmpty()) return true
-        val c = p.check
-        return listOf(p.title, p.kind.address, p.kind.typeName, c?.ip.orEmpty(), c?.country.orEmpty(),
-            Checker.country(c?.country.orEmpty())).any { it.lowercase().contains(q) }
+        addView(opts)
+        addView(rows)
     }
 
     fun fill() {
-        list.removeAllViews()
+        opts.removeAllViews()
         fun add(v: View) {
-            if (list.childCount > 0) list.addView(divider())
-            list.addView(v)
+            if (opts.childCount > 0) opts.addView(divider())
+            opts.addView(v)
         }
-        val q = query.trim().lowercase()
-        if (!proxiesOnly && q.isEmpty()) {
-            if (withDefault) add(option("По умолчанию",
-                if (settings.mode.viaVpn) "как весь телефон — ${settings.exitTitle(settings.vpn) ?: "выход VPN"}"
-                else "не в VPN (режим «${Mode.SELECTED.title}»)", false, current == Target.Default) { pick(Target.Default) })
-            // «Через VPN» — через общий выход, каким бы он ни был (решение пользователя 02.12).
-            val vpnTitle = settings.exitTitle(settings.vpn)
-            add(option("Через VPN", if (vpnTitle != null) "общий выход — $vpnTitle" else "общий выход не выбран — нажмите на прокси на «Выходах»",
-                vpnTitle == null, current == Target.Vpn) { pick(Target.Vpn) })
+        if (!proxiesOnly && query.isBlank() && groupId == null) {
+            if (withDefault) add(option("Без правила",
+                // Что будет с приложением без своего правила — в применённом режиме.
+                when {
+                    s.mode == Mode.SELECTED -> "как остальные приложения: сейчас не в VPN"
+                    else -> "как остальные приложения: сейчас через ${s.exitTitle(s.vpn) ?: "выход VPN (не выбран)"}"
+                }, false, current == Target.Default) { pick(Target.Default) })
+            // «Через VPN» — куда весь VPN, каким бы выход ни был (решение пользователя 02.12): без имени выхода.
+            val vpnSet = s.exitTitle(s.vpn) != null
+            add(option("Через VPN", if (vpnSet) "туда же, куда весь VPN" else "выход VPN не выбран: выберите его на «Выходах»",
+                !vpnSet, current == Target.Vpn) { pick(Target.Vpn) })
             add(option("Напрямую", "мимо прокси", false, current == Target.Direct) { pick(Target.Direct) })
-            add(option("Блок", "запретить интернет — работает, когда VPN включён", false, current == Target.Block) { pick(Target.Block) })
+            add(option("Блок", "нет доступа в сеть, пока включён VPN", false, current == Target.Block) { pick(Target.Block) })
+            if (all.isNotEmpty()) opts.addView(divider())
         }
-        if (many && cur != null && q.isEmpty() && groupId == null) {
-            add(groupHead("Сейчас"))
-            list.addView(divider())
-            list.addView(proxyOption(cur))
-        }
-        var shown = 0
-        var found = 0
-        for (g in settings.groups) {
-            if (groupId != null && g.id != groupId) continue
-            val ps = g.proxies.filter { matches(it, q) }
-            if (ps.isEmpty()) continue
-            found += ps.size
-            if (shown >= PICKER_LIMIT) continue
-            add(groupHead(if (many) "${g.name} · ${ps.size}" else g.name))
-            if (g.auto && q.isEmpty()) {
-                list.addView(divider())
-                list.addView(option("Авто — лучший из группы", "сервер выбирается сам, при сбое — следующий", false,
-                    (current as? Target.Via)?.proxyId == g.autoId) { pick(Target.Via(g.autoId)) })
-            }
-            for (p in ps) {
-                if (shown >= PICKER_LIMIT) break
-                list.addView(divider())
-                list.addView(proxyOption(p))
-                shown++
-            }
-        }
-        when {
-            all.isEmpty() && proxiesOnly ->
-                list.addView(text("Сначала добавьте прокси в «Выходах».", 14f, C.MUTED).apply { pad(14) })
-            all.isNotEmpty() && found == 0 && (q.isNotEmpty() || groupId != null) ->
-                add(text("Ничего не найдено", 14f, C.MUTED).apply { pad(14) })
-            found > shown ->
-                add(text("Показаны $shown из $found — уточните поиск", 13f, C.MUTED).apply { pad(14) })
-        }
+        pickRows(rows, PickMode(curId, query, groupId) { id -> pick(Target.Via(id)) })
+        if (all.isEmpty() && proxiesOnly) rows.addView(text("Сначала добавьте прокси в «Выходах».", 14f, C.MUTED).apply { pad(14) })
     }
 
-    val top = if (!many && settings.groups.size < 2) null else vbox(10) {
-        if (many) addView(field("", "Поиск: имя, адрес, IP, страна").apply {
-            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
-            compoundDrawablePadding = dp(10)
-            compoundDrawableTintList = android.content.res.ColorStateList.valueOf(C.MUTED)
-            background = shape(C.BG, 12, C.BORDER)
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun afterTextChanged(e: Editable?) { query = e.toString(); fill() }
-            })
-        })
-        if (settings.groups.size > 1) {
+    val top = if (!many && s.groups.size < 2) null else vbox(10) {
+        if (many) addView(searchField("", "Поиск: имя, адрес, IP, страна", bg = C.BG) { query = it; fill() })
+        if (s.groups.size > 1) {
             val chips = hbox(8)
             fun chipsFill() {
                 chips.removeAllViews()
@@ -176,7 +134,6 @@ internal fun MainActivity.exitPicker(title: String, current: Target?, withDefaul
 
 /** С какого числа прокси в выборе выхода — поиск; больше скольких строк сразу не показывать. */
 private const val PICKER_SEARCH_FROM = 8
-private const val PICKER_LIMIT = 150
 
 // ---------- Включить прокси ----------
 
@@ -222,12 +179,12 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
             if (apps.isNotEmpty() || sites.isNotEmpty()) {
                 addView(act("Убрать из правил",
                     listOfNotNull(
-                        apps.takeIf { it.isNotEmpty() }?.let { a -> "приложения: " + a.joinToString(", ") { Apps.label(this@useSheet, it.pkg) } + " — станут «по умолчанию»" },
+                        apps.takeIf { it.isNotEmpty() }?.let { a -> "приложения: " + a.joinToString(", ") { Apps.label(this@useSheet, it.pkg) } + " — станут «Без правила»" },
                         sites.takeIf { it.isNotEmpty() }?.let { "правил сайтов: ${it.size} — удалятся" },
                     ).joinToString("; "), false) {
                     confirm("Убрать «${p.title}» из правил?", listOfNotNull(
                         apps.takeIf { it.isNotEmpty() }?.let { a ->
-                            a.joinToString(", ") { Apps.label(this@useSheet, it.pkg) } + (if (a.size == 1) " станет" else " станут") + " «по умолчанию»."
+                            a.joinToString(", ") { Apps.label(this@useSheet, it.pkg) } + (if (a.size == 1) " станет" else " станут") + " «Без правила»."
                         },
                         sites.takeIf { it.isNotEmpty() }?.let { "Правила сайтов на него удалятся: " + it.joinToString(", ") { s -> s.pattern } + "." },
                     ).joinToString(" "), "Убрать") {
@@ -252,9 +209,9 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
             if (!fromSub || p.gone) {
                 addView(divider())
                 addView(act("Удалить", if (whole) "Сейчас это общий выход — сначала выберите другой" else
-                    "Правила на него станут «по умолчанию», правила сайтов на него удалятся", false, danger = true) {
+                    "Правила на него станут «Без правила», правила сайтов на него удалятся", false, danger = true) {
                     if (whole && vpnOn()) { toast("Это общий выход — сначала выберите другой и «Переключить»"); return@act }
-                    confirm("Удалить «${p.title}»?", "Правила на этот прокси станут «по умолчанию», правила сайтов на него удалятся.", "Удалить") {
+                    confirm("Удалить «${p.title}»?", "Правила на этот прокси станут «Без правила», правила сайтов на него удалятся.", "Удалить") {
                         save(settings.withoutProxy(p.id)); render()
                     }
                 })
@@ -685,7 +642,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
                 minHeight = dp(50)
                 background = pressable(shape(0, 14, C.DANGER_LINE), 14)
                 setOnClickListener {
-                    confirm("Удалить «${p.title}»?", "Правила на этот прокси станут «по умолчанию», правила сайтов на него удалятся.", "Удалить") {
+                    confirm("Удалить «${p.title}»?", "Правила на этот прокси станут «Без правила», правила сайтов на него удалятся.", "Удалить") {
                         save(settings.withoutProxy(p.id)); form = null; render()
                     }
                 }

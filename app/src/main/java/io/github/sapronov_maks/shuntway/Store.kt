@@ -14,6 +14,9 @@ object Store {
         return runCatching { Settings.fromJson(JSONObject(f.readText())) }.getOrElse { Settings() }
     }
 
+    /** Метка последней записи файла (время изменения) — окно замечает, что служба VPN записала свои итоги. */
+    fun stamp(ctx: Context): Long = file(ctx).lastModified()
+
     fun save(ctx: Context, s: Settings) {
         val f = file(ctx)
         val tmp = File(f.parentFile, f.name + ".tmp")

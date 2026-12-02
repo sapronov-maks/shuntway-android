@@ -112,7 +112,25 @@ void sw_exits_ready (int ok);
 
 /* Итог подключения к выходу: ok=1 — ответил, 0 — нет. Подряд идущие неудачи
  * (сбрасываются успехом) окно показывает как «прокси не отвечает». */
-void sw_exits_report (const SwExit *exit, int ok);
+/* Итог соединения через выход; key — сайт ([sw_exits_key], 0 — не знаем). */
+void sw_exits_report (const SwExit *exit, int ok, unsigned key);
+/* Ключ сайта для [sw_exits_report]: имя (если знаем) или адрес, без порта. */
+unsigned sw_exits_key (const struct sockaddr *dst, const char *host);
+
+/*
+ * «Авто»: три неудачи подряд у текущего сервера — не переход
+ * сразу, а подозрение. Поток «sw-event» зовёт func (группа, строка выхода);
+ * служба делает контрольную проверку сервера и отвечает [sw_exits_auto_verdict].
+ */
+typedef void (*SwSuspectFunc) (int idx, int id);
+/* Экономия батареи: неудачи не считаются вовсе (и метки сайтов), только пересылка. */
+void sw_exits_set_eco (int on);
+void sw_exits_set_suspect_func (SwSuspectFunc func);
+/* Уход с упавшего сервера (с контрольной проверкой) — вкл/выкл. */
+void sw_exits_auto_failover (int idx, int on);
+/* Итог контрольной проверки: dead — сервер мёртв (дальше по списку), иначе
+ * виноваты сайты: их неудачи на этом сервере не считаются 30 минут. */
+void sw_exits_auto_verdict (int idx, int id, int dead);
 void sw_exits_fails (int *out, int n);
 
 /* Выход для новой сессии или NULL (блок). host — имя сайта или NULL. */

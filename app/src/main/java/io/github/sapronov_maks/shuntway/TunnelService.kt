@@ -20,7 +20,8 @@ import java.net.InetAddress
 
 /**
  * Служба VPN — отдельный процесс ":vpn" (окно закрыто — его процесс выгружается, здесь только пересылка).
- * Ничего не делает по таймерам: пакеты приходят — пересылаем, нет — спим.
+ * Пакеты приходят — пересылаем, нет — спим. По сроку — только обновление подписок и проверка «Авто» ([Work]):
+ * одно отложенное событие на ближайший срок, пока окно закрыто (открыто — это делает оно).
  * Окно управляет ею через startService (включить / перечитать настройки / выключить) и bind с
  * [ACTION_CONTROL] (состояние, экран «Соединения»).
  */
@@ -33,9 +34,13 @@ class TunnelService : VpnService() {
     /** VPN включён (для журнала: «включён» или «настройки обновлены»). */
     @Volatile private var active = false
 
+    /** Окно открыто (держит связь [ACTION_CONTROL]): работу по сроку делает оно, служба настройки не пишет. */
+    @Volatile private var uiBound = false
+
     override fun onCreate() {
         super.onCreate()
         alive.incrementAndGet()
+        current = this
     }
 
     private val control = object : Binder() {
@@ -62,7 +67,126 @@ class TunnelService : VpnService() {
     }
 
     override fun onBind(intent: Intent?): IBinder? =
-        if (intent?.action == ACTION_CONTROL) control else super.onBind(intent)
+        if (intent?.action == ACTION_CONTROL) { uiBound = true; control } else super.onBind(intent)
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (intent?.action == ACTION_CONTROL) {
+            uiBound = false
+            // Окно закрылось — подошедшее за это время по сроку сделать сейчас (и поставить следующее).
+            work.execute { if (active) schedule() }
+            return true
+        }
+        return super.onUnbind(intent)
+    }
+
+    override fun onRebind(intent: Intent?) {
+        if (intent?.action == ACTION_CONTROL) uiBound = true
+        super.onRebind(intent)
+    }
+
+    /**
+     * Работа по сроку (В19): подписки и «Авто», только пока VPN включён и окно закрыто. Итоги — в настройки, VPN
+     * перечитывает их на ходу (сменился сервер «Авто» — только порядок кандидатов). «Проверять и во сне» — телефон
+     * не засыпает, пока идёт работа (не дольше 3 мин).
+     */
+    /**
+     * У «Авто» три неудачи подряд на сервере [id] (C, [Native.suspect]): виноват сервер или сайты?
+     * Контрольная проверка через этот же сервер — два надёжных адреса; не ответил ни один — сервер мёртв (дальше по
+     * списку), ответил — виноваты сайты (их неудачи на этом сервере не считаются 30 минут). Только по подозрению:
+     * пока всё работает — ни запросов, ни таймеров.
+     */
+    internal fun suspect(idx: Int, id: Int) = controlCheck.execute {
+        val p = plan
+        val e = p?.exits?.getOrNull(id)
+        val a = p?.autos?.firstOrNull { it.idx == idx }
+        if (e == null || a == null || !active) { Native.autoVerdict(idx, id, false); return@execute }
+        val alive = Checker.alive(ProxyServer(e.address, e.port, e.user, e.pass),
+            http = (e.type and Native.EXIT_LATE.inv()) == Native.EXIT_HTTP)
+        Native.autoVerdict(idx, id, !alive)
+        val title = p.exits.getOrNull(a.exit)?.label ?: "Авто"
+        if (alive) Journal.add(this, false, "«$title»: ${e.label} жив (контрольная проверка), не отвечают сайты — остаёмся")
+        else {
+            val next = p.exits.getOrNull(Native.autoCurrent(idx))?.label
+            Journal.add(this, true, "«$title»: ${e.label} не ответил на контрольную проверку" +
+                if (next != null && next != e.label) " — переход на $next" else "")
+        }
+    }
+
+    internal fun tick() = bg.execute {
+        // Сеть (скачивание, проверки) — в своём потоке: включение и выключение VPN ([work]) её не ждут.
+        if (!active) return@execute
+        if (uiBound) { work.execute { schedule() }; return@execute }
+        val s = Store.load(this)
+        val lock = if (s.sleepWork) getSystemService(android.os.PowerManager::class.java)
+            .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "shuntway:work").apply { acquire(3 * 60_000L) } else null
+        try {
+            val r = Work.runDue(this, s, System.currentTimeMillis() / 1000)
+            work.execute {
+                // Окно открылось, пока шла работа, — его настройки главнее: итоги не пишем (оно сделает само).
+                if (r.changed && active && !uiBound) {
+                    Store.save(this, r.settings)
+                    runCatching { up() }
+                    if (r.gone.isNotEmpty()) {
+                        GoneAsk.add(this, r.gone)
+                        notifyGone(r.gone.mapNotNull { r.settings.proxy(it)?.title })
+                    }
+                }
+                schedule()
+            }
+        } finally {
+            runCatching { lock?.release() }
+        }
+    }
+
+    /** Следующее событие — на ближайший срок; во сне будить — только с «Проверять и во сне». */
+    private fun schedule() {
+        val am = getSystemService(android.app.AlarmManager::class.java) ?: return
+        val pi = workIntent()
+        am.cancel(pi)
+        if (!active) return
+        val s = Store.load(this)
+        val next = Work.nextDue(s) ?: return
+        val wait = (next - System.currentTimeMillis() / 1000).coerceAtLeast(60) * 1000
+        val at = android.os.SystemClock.elapsedRealtime() + wait
+        // Без «во сне» — окно 10 мин (обычный set Android откладывает до +75 % срока) и без пробуждения: спит — ждёт.
+        if (s.sleepWork) am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
+        else am.setWindow(android.app.AlarmManager.ELAPSED_REALTIME, at, 10 * 60_000L, pi)
+    }
+
+    private fun workIntent(): PendingIntent = workIntent(this)
+
+    /**
+     * Сторож: Android 17 не поднимает погибшую службу VPN (ни START_STICKY, ни «Постоянный VPN»), а интернет тогда
+     * идёт мимо VPN. Пока VPN включён — редкое событие без пробуждений (спит телефон — ждёт); служба жива — ничего,
+     * погибла — [DownReceiver] скажет уведомлением.
+     */
+    private fun watch(on: Boolean) {
+        val am = getSystemService(android.app.AlarmManager::class.java) ?: return
+        val pi = downIntent(this)
+        am.cancel(pi)
+        if (!on) return
+        val first = android.os.SystemClock.elapsedRealtime() + DOWN_EVERY
+        am.setInexactRepeating(android.app.AlarmManager.ELAPSED_REALTIME, first, DOWN_EVERY, pi)
+    }
+
+    /** Серверы пропали из подписки, а на них правила (В17): нажатие — окно спросит, что делать. */
+    private fun notifyGone(titles: List<String>) = runCatching {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_SUBS, "Подписки: пропавшие серверы", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            setSound(null, null)
+            enableVibration(false)
+        })
+        val open = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val text = "Пропали из подписки: ${titles.joinToString(", ")}. На них были правила — нажмите, чтобы выбрать, что с ними делать."
+        nm.notify(NOTE_GONE, Notification.Builder(this, CHANNEL_SUBS)
+            .setSmallIcon(R.drawable.ic_vpn)
+            .setContentTitle("Серверы пропали из подписки")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build())
+    }
 
     /*
      * Включение, перестройка и выключение — в одном фоновом потоке [work] по очереди: остановка пересылки
@@ -90,6 +214,10 @@ class TunnelService : VpnService() {
         work.execute {
             if (restarted) Journal.add(this, true, "Служба VPN была закрыта Android — включена снова")
             val err = try { up() } catch (e: Exception) { "Ошибка включения: ${e.message ?: e.javaClass.simpleName}" }
+            if (err == null) {
+                schedule()
+                watch(Store.load(this).notifyDown)
+            }
             if (err != null) {
                 Status.write(this, Status.State.ERROR, err)
                 Journal.add(this, true, err)
@@ -110,6 +238,7 @@ class TunnelService : VpnService() {
         // и уведомлением.
         work.execute {
             Journal.add(this, true, "VPN отключён системой (включён другой VPN или отозвано разрешение)")
+            Status.want(this, false)
             shutdown()
             Status.write(this, Status.State.OFF, REVOKED)
             notifyRevoked()
@@ -138,6 +267,7 @@ class TunnelService : VpnService() {
     override fun onDestroy() {
         super.onDestroy()
         alive.decrementAndGet()
+        if (current === this) current = null
         work.execute {
             shutdown()
             // В процессе ":vpn" живёт только эта служба: VPN выключен — процесс не держим в памяти (кэшем Android).
@@ -161,8 +291,11 @@ class TunnelService : VpnService() {
             // «Авто»: новый лучший сервер того же набора — только порядок кандидатов, на ходу.
             for (a in built.autos) {
                 val old = cur.autos.firstOrNull { it.autoId == a.autoId } ?: continue
-                if (!old.cands.contentEquals(a.cands)) Native.reorderAuto(old.idx, a.cands)
+                // Новое решение по проверке — с первого кандидата, даже при том же порядке (C мог уйти с него при сбое).
+                if (!old.cands.contentEquals(a.cands) || old.decided != a.decided) Native.reorderAuto(old.idx, a.cands)
+                Native.autoFailover(old.idx, a.failover)
             }
+            Native.setEco(settings.ecoOn)
             val table = Router.Table(cur.table.byUid, cur.table.fallback, built.table.labels)
             plan = cur.withAutos(built.autos, table, built.warnings)
             Router.keep(settings.connLog)
@@ -193,6 +326,9 @@ class TunnelService : VpnService() {
                 return "Неверный прокси «${e.label}»"
         }
         for (a in p.autos) if (!Native.setAuto(a.exit, a.idx, a.cands)) return "Не задалось «${p.exits[a.exit].label}»"
+        for (a in p.autos) Native.autoFailover(a.idx, a.failover)
+        // Экономия батареи: счёт неудач не ведётся вовсе (решение пользователя 02.12: «при экономии нет вообще проверок»).
+        Native.setEco(settings.ecoOn)
         Native.setDirect(p.direct)
         for ((pattern, id) in p.sites) Native.addSite(pattern, id)
         Native.setSingle(p.single)
@@ -241,8 +377,8 @@ class TunnelService : VpnService() {
             val f = Native.fails()
             // «Не отвечает» — 3 и больше неудачных подключений подряд.
             val bad = JSONArray()
-            // Серверы «Авто» — не по одному: C сам уходит с упавшего, о группе говорит autos_down.
-            val cands = p.autos.flatMap { it.cands.toList() }.toSet()
+            // Серверы «Авто» — не по одному: служба сама уходит с упавшего, о группе говорит autos_down.
+            val cands = p.autos.filter { it.failover }.flatMap { it.cands.toList() }.toSet()
             labels.forEachIndexed { i, label -> if (i < f.size && f[i] >= 3 && i !in cands) bad.put(label) }
             o.put("failing", bad)
             o.put("xray", Core.running)
@@ -274,6 +410,8 @@ class TunnelService : VpnService() {
     private fun shutdown() {
         val wasOn = active
         active = false
+        runCatching { getSystemService(android.app.AlarmManager::class.java)?.cancel(workIntent()) }
+        runCatching { watch(false) }
         shutdownTunnel()
         // Ошибку и уже записанное «выключено» (с причиной — VPN забрало другое приложение) не затираем: onDestroy
         // после onRevoke зовёт shutdown ещё раз.
@@ -322,9 +460,52 @@ class TunnelService : VpnService() {
         const val CODE_WATCH = Binder.FIRST_CALL_TRANSACTION + 1
         const val CODE_DRAIN = Binder.FIRST_CALL_TRANSACTION + 2
         private const val CHANNEL = "vpn_icon"
-        private const val CHANNEL_QUIET = "vpn_quiet"
-        private const val CHANNEL_ALERT = "vpn_alert"
-        private const val NOTE_REVOKED = 2
+        const val CHANNEL_QUIET = "vpn_quiet"
+        internal const val CHANNEL_ALERT = "vpn_alert"
+        /** Как часто сторож смотрит, жива ли служба (неточно, без пробуждений). */
+        private const val DOWN_EVERY = 15 * 60_000L
+
+        internal fun workIntent(ctx: Context): PendingIntent = PendingIntent.getBroadcast(ctx, 0,
+            Intent(ctx, WorkReceiver::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+        internal fun downIntent(ctx: Context): PendingIntent = PendingIntent.getBroadcast(ctx, 1,
+            Intent(ctx, DownReceiver::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+        /**
+         * Служба погибла, а VPN не выключали: «выключено» с причиной (окно покажет под кнопкой; если ещё не
+         * записано) и уведомление — нажатие включает VPN сразу (разрешение есть) или открывает окно (разрешения нет).
+         */
+        fun reportDown(ctx: Context) {
+            if (Status.read(ctx).state == Status.State.ON) {
+                Status.write(ctx, Status.State.OFF, Status.DOWN)
+                Journal.add(ctx, true, Status.DOWN_LOG)
+            }
+            if (!Store.load(ctx).notifyDown) return
+            runCatching {
+                val nm = ctx.getSystemService(NotificationManager::class.java)
+                nm.createNotificationChannel(NotificationChannel(CHANNEL_ALERT, "VPN выключен системой",
+                    NotificationManager.IMPORTANCE_DEFAULT).apply { setSound(null, null); enableVibration(false) })
+                val tap = if (VpnService.prepare(ctx) == null)
+                    PendingIntent.getForegroundService(ctx, 2, Intent(ctx, TunnelService::class.java), PendingIntent.FLAG_IMMUTABLE)
+                else PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                nm.notify(NOTE_REVOKED, Notification.Builder(ctx, CHANNEL_ALERT)
+                    .setSmallIcon(R.drawable.ic_vpn)
+                    .setContentTitle("VPN Shuntway выключился")
+                    .setContentText("Android закрыл VPN. Нажмите, чтобы включить снова.")
+                    .setContentIntent(tap)
+                    .setAutoCancel(true)
+                    .build())
+            }
+        }
+        internal const val NOTE_REVOKED = 2
+        internal const val NOTE_GONE = 3
+        private const val CHANNEL_SUBS = "subs"
+        /** Служба этого процесса (для [WorkReceiver]). */
+        @Volatile internal var current: TunnelService? = null
+        /** Работа по сроку (сеть) — отдельно от включения и выключения. */
+        private val bg = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "vpn-bg") }
+        /** Контрольные проверки «Авто» — отдельно от работы по сроку (та бывает долгой). */
+        private val controlCheck = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "vpn-control") }
         /** Под кнопкой — коротко (шапка закреплена); подробно — в уведомлении. */
         const val REVOKED = "VPN выключил Android: его забрало другое приложение (Happ и т.п.) или отключили в настройках"
         private const val REVOKED_LONG = "VPN выключил Android: его забрало другое приложение (например, Happ — и при " +
@@ -374,5 +555,43 @@ class TunnelService : VpnService() {
         fun stop(ctx: Context) {
             ctx.startService(Intent(ctx, TunnelService::class.java).setAction(ACTION_STOP))
         }
+    }
+}
+
+/**
+ * Приложение обновилось (В3 отзыва 02.12): Android закрывает при установке все его процессы, и VPN тоже, а сам его
+ * не поднимает. Был включён — включаем снова (сразу после установки Android это разрешает). Выключил пользователь —
+ * файл состояния «выключено», ничего не делаем.
+ */
+class ReplacedReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(ctx: android.content.Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        if (!Status.wanted(ctx) || VpnService.prepare(ctx) != null) return
+        Journal.add(ctx, false, "Приложение обновлено — VPN включён снова")
+        runCatching { TunnelService.start(ctx) }
+            .onFailure { Journal.add(ctx, true, "После обновления Android не дал включить VPN: ${it.message}") }
+    }
+}
+
+/**
+ * Сторож службы VPN (процесс `:vpn`): служба жива — ничего. Нет её, а VPN не выключали (ни кнопкой, ни другим
+ * приложением) — процесс погиб: сказать один раз и больше не смотреть.
+ */
+class DownReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(ctx: android.content.Context, intent: Intent) {
+        if (TunnelService.current != null) return
+        runCatching { ctx.getSystemService(android.app.AlarmManager::class.java)?.cancel(TunnelService.downIntent(ctx)) }
+        // ON — служба погибла, а процесс `:vpn` (этот приёмник) жив; DOWN — гибель уже заметило окно или плитка.
+        val st = Status.read(ctx)
+        if (Status.wanted(ctx) && (st.state == Status.State.ON || st.text == Status.DOWN)) TunnelService.reportDown(ctx)
+    }
+}
+
+/** Срок работы по расписанию (подписки, «Авто») — в процессе `:vpn`, службе VPN, если она включена. */
+class WorkReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(ctx: android.content.Context, intent: Intent) {
+        // Служба погибла (будильник переживает гибель процесса) — снять, чтобы не поднимать процесс впустую.
+        TunnelService.current?.tick()
+            ?: runCatching { ctx.getSystemService(android.app.AlarmManager::class.java)?.cancel(TunnelService.workIntent(ctx)) }
     }
 }

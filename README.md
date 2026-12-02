@@ -24,15 +24,18 @@ The interface is in Russian.
 - **Subscriptions**, as in the Windows version: a provider link, "Present as" (Happ by default / INCY / Shuntway /
   your own User-Agent) and a device ID (by default derived from the phone ID; enter an ID already in use so as not to
   take another device slot). Each section of the subscription becomes a group; servers from Happ-style JSON are kept
-  as whole Xray outbounds. Expiry and traffic are shown. Updated when you open the app and it is due (as the
-  provider asks, or every 3/6/12/24 h) and by button — never in the background. A group is checked with one
-  temporary Xray.
+  as whole Xray outbounds. Expiry and traffic are shown. Updated when due (as the provider asks, every 3/6/12/24 h, or
+  manually only) — while the VPN is on or when you open the app — and by button; right after an update, the Auto
+  exits in use in its sections can be checked (only those, not every server). A group is checked with one temporary
+  Xray.
 - **Groups collapse** with a tap on the header; big groups start collapsed. **Often used**: the top 3 exits of the
   last 30 days are shown above the list in the "All via VPN…" modes.
-- **Auto — the best of a group** (group menu → Auto-select): the group is checked when you turn the VPN on or
-  switch, and the fastest server is used; if it stops responding (3 failed connections in a row), the next one is
-  used at once. No checks in the background, no extra traffic. Subscription sections where the provider offers
-  auto-selection have it on from the start.
+- **Auto — the best of a group** (group menu ⋯ → Auto-select; a subscription has "Auto in all sections"). The
+  VPN starts at once on the best server by the previous check; a check runs alongside, and Auto moves to the best by
+  it. If a server fails 3 times in a row, one control check goes through it: no answer — the next server at once;
+  an answer — the sites are to blame, Auto stays, and failures to those sites are ignored for 30 minutes. While
+  everything works there are no extra requests and no timers. **Scheduled check** (off by default): while the VPN is
+  on and Auto is in use, every 30 min – 4 h, light or full, and can also move to a clearly faster server.
 - **Add proxy**: paste links, one or many (`http://…`, `socks5://…`, `vless://…`, `login:password@ip:port`,
   `ip:port:login:password`), or fill in the fields on the **Manually** tab. Groups.
 - **Block UDP** for a SOCKS5 or VLESS proxy: for servers without UDP or when the mobile network blocks UDP to the
@@ -40,12 +43,21 @@ The interface is in Russian.
 - **Stays on**: the app never turns the VPN off by itself. Changing the mode, proxies or rules switches traffic
   without dropping the VPN. Turn on Android's **Always-on VPN** (Settings → Leak protection shows whether it is
   on and opens the right screen): Android then starts the VPN by itself after a reboot and after an app update.
+  The same section has Android's "Block connections without VPN" and **"Tell me if the VPN turned off by itself"**:
+  if Android closes the VPN, a notification comes; tapping it turns the VPN back on.
 - **VLESS** goes through Xray, which runs only while some rule needs it. Reality and XHTTP links (with the
   `extra` parameter) are pasted as is.
-- **Connections**: which app goes where and through what, collected only while the screen is open.
-- **Updates**: once a day, when you open the app, it looks for a new release on GitHub (or tap **Check** in
-  Settings). It installs only when you tap **Update**; settings and proxies are kept.
+- **Connections**: which app goes where and through what; collected while the screen is open, or all the time
+  while the VPN is on if the connection log is turned on in Settings.
+- **Updates**: once a day, when you open the app, it looks for a new release on GitHub (can be turned off;
+  **Check** in Settings always works). It installs only when you tap **Update**; settings and proxies are kept.
 - **Notification icon**: off by default (Android shows its VPN key anyway); can be turned on in Settings.
+- **Battery saver** (Settings, with confirmation): turns off everything the app does by itself — scheduled
+  subscription updates and the check after them, "Check while asleep", the "VPN turned off" notification, the
+  connection log and the new-version search; Auto freezes on its current server (no checks, also when the VPN is
+  turned on, and no failover — ⟳ on the group picks a live one); forwarding does not even count failures. The VPN
+  and rules keep working. Turn it off and the
+  previous settings return.
 - **Quiet**: no other background work; "direct" without site rules bypasses the VPN completely.
 - HTTP and SOCKS5 forwarding is done in C (a fork of [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel)),
   so the VPN service stays small: about 24 MB without Xray.

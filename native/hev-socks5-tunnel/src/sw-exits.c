@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -64,8 +65,25 @@ typedef struct
     volatile int cur;
     /* Переходов подряд без единого ответа: >= n — не отвечает ни один. */
     volatile int down;
+    /* Уход с упавшего сервера (с контрольной проверкой) включён. */
+    volatile int failover;
+    /* Ждём итога контрольной проверки текущего сервера. */
+    volatile int suspect;
     int cands[SW_AUTO_CANDS];
 } SwAuto;
+
+/* Сайты последних неудач подряд (по выходу) и «прощённые» — неудачи к ним не
+ * считаются: контрольная проверка показала, что сервер жив, виноват сайт. */
+#define SW_EXCUSED 8
+#define SW_EXCUSE_SEC (30 * 60)
+static unsigned lastfail[SW_MAX_EXITS][SW_AUTO_FAILS];
+static unsigned excused[SW_MAX_EXITS][SW_EXCUSED];
+static time_t excused_at[SW_MAX_EXITS][SW_EXCUSED];
+
+static SwSuspectFunc suspect_func;
+static volatile int eco;
+static int event_fds[2] = { -1, -1 };
+static pthread_once_t event_once = PTHREAD_ONCE_INIT;
 
 static SwExit exits[SW_MAX_EXITS];
 static volatile int fails[SW_MAX_EXITS];
@@ -107,6 +125,8 @@ sw_exits_clear (void)
     direct_wanted = 0;
     memset ((void *)fails, 0, sizeof (fails));
     memset ((void *)autos, 0, sizeof (autos));
+    memset (lastfail, 0, sizeof (lastfail));
+    memset (excused, 0, sizeof (excused));
 }
 
 int
@@ -156,8 +176,69 @@ sw_exits_reorder_auto (int idx, const int *ids, int n)
         a->cands[i] = ids[i];
     a->cur = 0;
     a->down = 0;
+    a->suspect = 0;
     fails[ids[0]] = 0;
     return 0;
+}
+
+void
+sw_exits_auto_failover (int idx, int on)
+{
+    if (idx >= 0 && idx < SW_MAX_AUTO)
+        autos[idx].failover = on;
+}
+
+static time_t
+mono_sec (void)
+{
+    struct timespec ts;
+
+    clock_gettime (CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+void
+sw_exits_auto_verdict (int idx, int id, int dead)
+{
+    SwAuto *a;
+    int i, j;
+
+    if (idx < 0 || idx >= SW_MAX_AUTO || id < 0 || id >= SW_MAX_EXITS)
+        return;
+    a = &autos[idx];
+    if (a->n < 1)
+        return;
+    if (dead) {
+        if (a->n > 1 && a->cands[a->cur] == id) {
+            if (a->down < 1000000)
+                a->down++;
+            a->cur = (a->cur + 1) % a->n;
+            fails[a->cands[a->cur]] = 0;
+            LOG_I ("auto %d: exit %d dead, next %d", idx, id, a->cands[a->cur]);
+        }
+    } else {
+        /* Сервер жив: сайты последних неудач — «прощены» на 30 минут. */
+        time_t now = mono_sec ();
+        for (i = 0; i < SW_AUTO_FAILS; i++) {
+            unsigned k = lastfail[id][i];
+            int slot = 0;
+            if (!k)
+                continue;
+            for (j = 0; j < SW_EXCUSED; j++) {
+                if (excused[id][j] == k) {
+                    slot = j;
+                    break;
+                }
+                if (excused_at[id][j] < excused_at[id][slot])
+                    slot = j;
+            }
+            excused[id][slot] = k;
+            excused_at[id][slot] = now;
+        }
+        fails[id] = 0;
+        LOG_I ("auto %d: exit %d alive, sites excused", idx, id);
+    }
+    a->suspect = 0;
 }
 
 int
@@ -539,37 +620,154 @@ broken:
 }
 
 void
-sw_exits_report (const SwExit *exit, int ok)
+sw_exits_set_eco (int on)
+{
+    eco = on;
+    if (on) {
+        /* Прежний счёт ни к чему: при экономии он не ведётся. */
+        memset ((void *)fails, 0, sizeof (fails));
+        memset (lastfail, 0, sizeof (lastfail));
+    }
+}
+
+unsigned
+sw_exits_key (const struct sockaddr *dst, const char *host)
+{
+    const unsigned char *p;
+    unsigned h = 2166136261u;
+    size_t n;
+
+    if (eco)
+        return 0;
+    if (host && host[0]) {
+        p = (const unsigned char *)host;
+        n = strlen (host);
+    } else if (dst && dst->sa_family == AF_INET6) {
+        p = (const unsigned char *)&((const struct sockaddr_in6 *)dst)->sin6_addr;
+        n = 16;
+    } else if (dst && dst->sa_family == AF_INET) {
+        p = (const unsigned char *)&((const struct sockaddr_in *)dst)->sin_addr;
+        n = 4;
+    } else {
+        return 0;
+    }
+    while (n--)
+        h = (h ^ *p++) * 16777619u;
+    return h ? h : 1;
+}
+
+static int
+is_excused (int id, unsigned key)
+{
+    time_t now;
+    int j;
+
+    if (!key)
+        return 0;
+    now = mono_sec ();
+    for (j = 0; j < SW_EXCUSED; j++)
+        if (excused[id][j] == key) {
+            if (now - excused_at[id][j] < SW_EXCUSE_SEC)
+                return 1;
+            excused[id][j] = 0;
+        }
+    return 0;
+}
+
+static void
+suspect_send (int idx, int id)
+{
+    int msg[2] = { idx, id };
+
+    /* Неблокирующая запись из задачи туннеля; канал полон — пропустить
+     * (подозрение снимется, следующая неудача пошлёт снова). */
+    if (event_fds[0] < 0 || write (event_fds[0], msg, sizeof (msg)) != sizeof (msg))
+        autos[idx].suspect = 0;
+}
+
+void
+sw_exits_report (const SwExit *exit, int ok, unsigned key)
 {
     int id = exit - exits;
+    int i;
 
-    if (id < 0 || id >= SW_MAX_EXITS)
+    if (eco || id < 0 || id >= SW_MAX_EXITS)
         return;
     if (ok) {
-        int i;
         fails[id] = 0;
         for (i = 0; i < SW_MAX_AUTO; i++)
             if (autos[i].n > 0 && autos[i].cands[autos[i].cur] == id)
                 autos[i].down = 0;
-    } else if (fails[id] < 1000000) {
+        return;
+    }
+    /* Сайт, про который уже знаем, что сервер ни при чём, — не в счёт. */
+    if (is_excused (id, key))
+        return;
+    if (fails[id] < 1000000) {
+        lastfail[id][fails[id] % SW_AUTO_FAILS] = key;
         fails[id]++;
     }
 
-    /* «Авто»: текущий кандидат перестал отвечать — дальше по списку (по кругу).
-     * Следующий начинает с чистого счёта, чтобы не перескочить сразу. */
-    if (!ok && fails[id] >= SW_AUTO_FAILS) {
-        int i;
+    /* «Авто»: текущий сервер не ответил трижды подряд —
+     * подозрение; переход — только если контрольная проверка не прошла.
+     * Уход выключен — сервер не меняется сам. */
+    if (fails[id] >= SW_AUTO_FAILS) {
         for (i = 0; i < SW_MAX_AUTO; i++) {
             SwAuto *a = &autos[i];
-            if (a->n > 0 && a->cands[a->cur] == id && a->down < 1000000)
-                a->down++;
-            if (a->n > 1 && a->cands[a->cur] == id) {
-                a->cur = (a->cur + 1) % a->n;
-                fails[a->cands[a->cur]] = 0;
-                LOG_I ("auto %d: exit %d failed, next %d", i, id, a->cands[a->cur]);
+            if (a->n > 1 && a->failover && !a->suspect &&
+                a->cands[a->cur] == id && suspect_func) {
+                a->suspect = 1;
+                suspect_send (i, id);
             }
         }
     }
+}
+
+static void *
+event_thread (void *data)
+{
+    int msg[2];
+
+    /* Без подозрений спит в read — процессор не тратит. */
+    while (full_io (event_fds[1], msg, sizeof (msg), 0) == sizeof (msg))
+        if (suspect_func)
+            suspect_func (msg[0], msg[1]);
+    return NULL;
+}
+
+static void
+event_init (void)
+{
+    pthread_attr_t attr;
+    pthread_t thread;
+    int fds[2];
+
+    if (socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) < 0)
+        return;
+    if (fcntl (fds[0], F_SETFL, fcntl (fds[0], F_GETFL) | O_NONBLOCK) < 0)
+        goto close;
+    event_fds[0] = fds[0];
+    event_fds[1] = fds[1];
+    pthread_attr_init (&attr);
+    pthread_attr_setdetachstate (&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create (&thread, &attr, event_thread, NULL) != 0) {
+        pthread_attr_destroy (&attr);
+        event_fds[0] = event_fds[1] = -1;
+        goto close;
+    }
+    pthread_attr_destroy (&attr);
+    return;
+
+close:
+    close (fds[0]);
+    close (fds[1]);
+}
+
+void
+sw_exits_set_suspect_func (SwSuspectFunc func)
+{
+    suspect_func = func;
+    pthread_once (&event_once, event_init);
 }
 
 void

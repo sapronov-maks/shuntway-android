@@ -25,11 +25,17 @@ private val EVERY = listOf(
 
 internal fun MainActivity.subFormView(sub: Subscription?): View {
     var client = sub?.client ?: "happ"
-    var every = sub?.every ?: Every()
+    // Новая подписка при экономии батареи — только вручную и без проверки после обновления (иначе экономия выключится).
+    val eco = sub == null && settings.ecoOn
+    var every = sub?.every ?: if (eco) Every("manual") else Every()
     val off = (sub?.off ?: emptyList()).toMutableSet()
     // «Авто» по разделам (п. 6 отзыва 02.12; на ПК — «Выход «Авто» во всех разделах» и переключатель у раздела).
     val subGroups = settings.groups.filter { sub != null && it.sub == sub.id }
     val autoOn = subGroups.filter { it.auto }.map { it.section }.toMutableSet()
+    // «Авто» во всех разделах (с расписанием проверки) и проверка после обновления (В19).
+    var autoAll = sub?.autoAll ?: false
+    var cfg = sub?.autoCfg ?: AutoCfg()
+    var checkAfter = sub?.checkAfter ?: !eco
     val url = field(sub?.url.orEmpty(), "https://…", mono = true).apply {
         isSingleLine = false
         minLines = 2
@@ -71,7 +77,7 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
             "«ID устройства»). Пусто — без ID (многие провайдеры тогда не дают серверов).", 12f, C.MUTED))
 
         body.addView(vbox(8) {
-            addView(text("Обновлять", 12f, C.MUTED))
+            addView(text("Обновление подписки (всей сразу)", 12f, C.MUTED))
             addView(vbox {
                 background = shape(C.BG, 14, C.BORDER)
                 clipToOutline = true
@@ -82,41 +88,33 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
                     addView(option(label, note, false, e == every) { every = e; fill() })
                 }
             })
-            addView(text("Обновляется, когда вы открываете приложение и срок подошёл, и кнопкой ⟳. В фоне — ничего.",
-                12f, C.MUTED))
+            addView(text("Обновляется по сроку, только пока VPN включён (или когда вы открываете приложение, а срок " +
+                "подошёл), и кнопкой ⟳.", 12f, C.MUTED))
+        })
+
+        body.addView(vbox(8) {
+            addView(text("Проверка серверов и «Авто»", 12f, C.MUTED))
+            addView(vbox {
+                background = shape(C.BG, 14, C.BORDER)
+                clipToOutline = true
+                addView(checkRow("Проверять «Авто» после обновления",
+                    "Сразу после обновления — проверка разделов, чьё «Авто» выбрано (только они, не все серверы): «Авто» " +
+                        "берёт лучший из нового списка. Засчитывается как проверка по расписанию.", checkAfter, warnOn = false) { checkAfter = !checkAfter; fill() }
+                    .apply { pad(14, 10) })
+                addView(divider())
+                addView(checkRow("«Авто» во всех разделах",
+                    if (autoAll) "У всех разделов, и у новых, есть «Авто» (уходит с упавшего сервера сам), проверка по " +
+                        "расписанию — как ниже. В разделе его не выключить."
+                    else "Выключено — «Авто» у каждого раздела своё (столбец «Автовыбор» ниже, настройки — у группы).",
+                    autoAll, warnOn = false) { autoAll = !autoAll; fill() }.apply { pad(14, 10) })
+            })
+            if (autoAll || checkAfter) addView(vbox(8).also { box ->
+                autoCfgBlock(box, { cfg }, kindOnly = !autoAll, needKind = checkAfter) { cfg = it }
+            })
         })
 
         val sections = sub?.sections.orEmpty()
-        if (sections.isNotEmpty()) body.addView(vbox(8) {
-            addView(text("Какие разделы брать (каждый — своя группа)", 12f, C.MUTED))
-            sections.forEach { name ->
-                val shown = subGroups.firstOrNull { it.section == name }?.name ?: name
-                addView(checkRow(shown, (if (name in off) "не берётся" else "берётся") + if (shown != name) " · раздел «$name»" else "", name !in off) {
-                    if (name in off) off -= name else off += name
-                    fill()
-                })
-            }
-        })
-        val taken = subGroups.map { it.section }.distinct()
-        if (taken.isNotEmpty()) body.addView(vbox(8) {
-            addView(text("«Авто» — лучший сервер раздела", 12f, C.MUTED))
-            val all = taken.all { it in autoOn }
-            addView(checkRow("Во всех разделах", if (all) "у каждого раздела есть «Авто»" else "включить «Авто» у всех разделов сразу", all, warnOn = false) {
-                if (all) autoOn.clear() else autoOn += taken
-                fill()
-            })
-            taken.forEach { name ->
-                // Переименованный раздел — под своим именем, исходное — в подписи.
-                val shown = subGroups.firstOrNull { it.section == name }?.name ?: name
-                val note = (if (name in autoOn) "есть «Авто»" else "без «Авто»") + if (shown != name) " · раздел «$name»" else ""
-                addView(checkRow(shown, note, name in autoOn, warnOn = false) {
-                    if (name in autoOn) autoOn -= name else autoOn += name
-                    fill()
-                })
-            }
-            addView(text("«Авто» сам выбирает сервер раздела по последней проверке, при сбое переходит на следующий. В фоне " +
-                "ничего не проверяется. Выключенное «Авто», выбранное в правилах, станет «по умолчанию».", 12f, C.MUTED))
-        })
+        if (sections.isNotEmpty()) body.addView(sectionsTable(sections, subGroups, off, autoOn) { autoAll })
         if (sub != null && sub.info.title.isNotEmpty()) body.addView(vbox(4) {
             background = shape(C.SURFACE, 12, C.BORDER)
             pad(12)
@@ -136,7 +134,7 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
         if (client == "custom" && ua.text.isBlank()) { err.text = "Впишите User-Agent"; return null }
         val base = sub ?: Subscription(id = "sub" + Ids.next(), url = u)
         return base.copy(url = u, client = client, userAgent = ua.text.toString().trim(), hwid = hwid.text.toString().trim(),
-            every = every, off = off.toList())
+            every = every, off = off.toList(), autoAll = autoAll, autoCfg = cfg, checkAfter = checkAfter)
     }
 
     return vbox(12) {
@@ -157,7 +155,7 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
                 minHeight = dp(50)
                 background = pressable(shape(0, 14, C.DANGER_LINE), 14)
                 setOnClickListener {
-                    confirm("Удалить подписку «${sub.title}»?", "Уберутся все её группы; правила на её серверы станут «по умолчанию».", "Удалить") {
+                    confirm("Удалить подписку «${sub.title}»?", "Уберутся все её группы; правила на её серверы станут «Без правила».", "Удалить") {
                         save(Subs.remove(settings, sub.id)); form = null; render()
                     }
                 }
@@ -166,12 +164,15 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
                 val s = build() ?: return@primary
                 val offChanged = sub != null && s.off.toSet() != sub.off.toSet()
                 var next = settings.copy(subs = if (sub == null) settings.subs + s else settings.subs.map { if (it.id == s.id) s else it })
-                // «Авто» разделов: выключенное — убрать из правил и общего выхода (станут «по умолчанию»).
+                // «Авто» во всех разделах — у всех загруженных разделов (новые получат при обновлении).
+                if (s.autoAll) autoOn += subGroups.map { it.section }
+                // «Авто» разделов: выключенное — убрать из правил и общего выхода (станут «Без правила»).
                 val autoChanged = subGroups.any { it.auto != (it.section in autoOn) }
                 subGroups.filter { it.auto && it.section !in autoOn }.forEach { g -> next = next.withoutProxy(g.autoId) }
                 next = next.copy(groups = next.groups.map { g -> if (g.sub == s.id && subGroups.any { it.id == g.id }) g.copy(auto = g.section in autoOn) else g })
                 // Снятые галочки — разделы уходят сразу (как «Не брать этот раздел»); отмеченные вернутся при обновлении.
                 if (offChanged) next.groups.filter { it.sub == s.id && it.section in s.off }.forEach { g -> next = next.withoutGroup(g) }
+                next = next.withSubAuto(s.id)
                 save(next, reload = offChanged || autoChanged)
                 form = null
                 render()
@@ -180,3 +181,107 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
         })
     }
 }
+
+/**
+ * Разделы подписки — одна таблица (В1 отзыва 02.12, вместо двух одинаковых списков подряд): «Показывать» — раздел
+ * есть на «Выходах» своей группой; «Автовыбор» — у раздела есть «Авто» (лучший сервер раздела). Не путать с
+ * обновлением — оно у подписки целиком, выше. Строка «Все разделы» — весь столбец разом. Отметки меняются на месте.
+ */
+private fun MainActivity.sectionsTable(sections: List<String>, subGroups: List<Group>, off: MutableSet<String>,
+                                       autoOn: MutableSet<String>, autoAll: () -> Boolean): View = vbox(8) {
+    val taken = subGroups.map { it.section }.toSet()
+    val refresh = mutableListOf<() -> Unit>()
+    fun refreshAll() = refresh.forEach { it() }
+    // Ячейка с отметкой: null — нельзя (раздел не показывается или ещё не загружен).
+    // locked — задано подпиской («Авто» во всех разделах): отметка бледнее, в разделе не меняется.
+    fun cell(state: () -> Boolean?, desc: String, locked: () -> Boolean = { false }, click: () -> Unit): FrameLayout = FrameLayout(this@sectionsTable).apply {
+        background = pressable(ColorDrawable(0), 10)
+        fun draw() {
+            removeAllViews()
+            val on = state()
+            alpha = if (locked()) 0.45f else 1f
+            addView(FrameLayout(context).apply {
+                background = when (on) {
+                    true -> shape(C.ACCENT, 6)
+                    false -> shape(0, 6, C.RING_OFF, 2)
+                    null -> shape(0, 6, C.DIVIDER, 2)
+                }
+                if (on == true) addView(icon(R.drawable.ic_check, C.ON_ACCENT, 16), FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+            }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            contentDescription = desc + when (on) { true -> ", включено"; false -> ", выключено"; null -> ", недоступно" }
+        }
+        draw()
+        refresh += { draw() }
+        setOnClickListener { click() }
+    }
+    fun row(title: String, note: () -> String, show: () -> Boolean?, auto: () -> Boolean?, onShow: () -> Unit, onAuto: () -> Unit,
+            head: Boolean = false) = hbox(0) {
+        pad(14, 4, 4, 4)
+        minimumHeight = dp(48)
+        gravity = Gravity.CENTER_VERTICAL
+        if (head) setBackgroundColor(C.SURFACE2)
+        addView(vbox(2) {
+            addView(text(title, 14f, bold = true, lines = 2))
+            val n = text(note(), 11f, C.MUTED, lines = 2)
+            fun upd() { n.text = note(); n.visibility = if (n.text.isEmpty()) View.GONE else View.VISIBLE }
+            upd()
+            refresh += { upd() }
+            addView(n)
+        }, lp(0, WRAP_CONTENT, 1f))
+        addView(cell(show, "$title: показывать", click = onShow), LinearLayout.LayoutParams(dp(COL), dp(44)))
+        addView(cell(auto, "$title: автовыбор", autoAll, onAuto), LinearLayout.LayoutParams(dp(COL), dp(44)))
+    }
+    addView(text("Разделы подписки: каждый будет своей группой на «Выходах»", 12f, C.MUTED))
+    addView(vbox {
+        background = shape(C.BG, 14, C.BORDER)
+        clipToOutline = true
+        addView(hbox(0) {
+            pad(14, 8, 4, 8)
+            setBackgroundColor(C.SURFACE2)
+            addView(View(context), lp(0, 1, 1f))
+            addView(text("Показывать", 12f, C.MUTED, bold = true).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(dp(COL), WRAP_CONTENT))
+            addView(text("Автовыбор", 12f, C.MUTED, bold = true).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(dp(COL), WRAP_CONTENT))
+        })
+        addView(divider())
+        // «Все разделы»: весь столбец разом.
+        val autoAble = { taken.filter { it !in off } }
+        addView(row("Все разделы", { "" },
+            show = { sections.none { it in off } },
+            auto = { if (autoAll()) true else autoAble().takeIf { it.isNotEmpty() }?.all { it in autoOn } },
+            onShow = { if (sections.none { it in off }) off += sections else off.clear(); refreshAll() },
+            onAuto = {
+                val a = if (autoAll()) emptyList() else autoAble()
+                if (autoAll()) toast("«Авто» во всех разделах — как у подписки (переключатель выше)")
+                if (a.isNotEmpty()) {
+                    if (a.all { it in autoOn }) autoOn -= a.toSet() else autoOn += a
+                    refreshAll()
+                }
+            }, head = true))
+        sections.forEach { name ->
+            addView(divider())
+            // Переименованный раздел — под своим именем, исходное — в подписи.
+            val shown = subGroups.firstOrNull { it.section == name }?.name ?: name
+            addView(row(shown, {
+                listOfNotNull(if (shown != name) "раздел «$name»" else null,
+                    if (name !in taken && name !in off) "появится после сохранения" else null).joinToString(" · ")
+            },
+                show = { name !in off },
+                auto = { if (name in off || name !in taken) null else autoAll() || name in autoOn },
+                onShow = { if (name in off) off -= name else off += name; refreshAll() },
+                onAuto = {
+                    when {
+                        autoAll() && name !in off && name in taken -> toast("«Авто» во всех разделах — как у подписки (переключатель выше)")
+                        name in off -> toast("Раздел не показывается: автовыбор ему не нужен")
+                        name !in taken -> toast("Раздел ещё не загружен: автовыбор можно будет включить после сохранения")
+                        else -> { if (name in autoOn) autoOn -= name else autoOn += name; refreshAll() }
+                    }
+                }))
+        }
+    })
+    addView(text("Автовыбор: в разделе есть строка «Авто» — лучший сервер раздела, с упавшего уходит сам. Проверка по " +
+        "расписанию — в настройках группы (⋯ у раздела) или выше, если «Авто» во всех разделах. Выключенный автовыбор, " +
+        "выбранный в правилах, станет «Без правила».", 12f, C.MUTED))
+}
+
+/** Ширина столбца отметок в таблице разделов. */
+private const val COL = 84

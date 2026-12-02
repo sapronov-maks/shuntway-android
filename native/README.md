@@ -17,9 +17,13 @@
 
 - `src/sw-exits.c/.h` — таблица выходов (SOCKS5 / SOCKS5 без UDP — `SW_EXIT_SOCKS5_TCP` / HTTP / блок /
   «Авто» — `SW_EXIT_AUTO`; строка 63 — «напрямую»). «Авто»: строка-указатель на группу до 16 кандидатов
-  (`sw_exits_set_auto`); соединение — в текущего, при `SW_AUTO_FAILS` (3) неудачах подряд текущим становится
-  следующий (`sw_exits_report`); текущий — `sw_exits_auto_current`; «не отвечает ни один» — `sw_exits_auto_down`;
-  новый порядок того же набора на ходу, без остановки туннеля — `sw_exits_reorder_auto`. Флаг `SW_EXIT_LATE`
+  (`sw_exits_set_auto`); соединение — в текущего. `SW_AUTO_FAILS` (3) неудачи подряд у текущего
+  (`sw_exits_report`, с ключом сайта — `sw_exits_key`) — не переход сразу, а подозрение: поток `sw-event` зовёт
+  `Native.suspect`, служба делает контрольную проверку сервера и отвечает `sw_exits_auto_verdict` (мёртв —
+  следующий; жив — сайты последних неудач «прощены» на 30 минут, их неудачи не считаются). Уход с упавшего
+  включается `sw_exits_auto_failover` (выключен — сервер сам не меняется); экономия батареи — `sw_exits_set_eco`:
+  неудачи и метки сайтов не считаются вовсе; текущий — `sw_exits_auto_current`; «не отвечает ни один» — `sw_exits_auto_down`;
+  новый порядок того же набора на ходу, без остановки туннеля, — `sw_exits_reorder_auto` (и с первого кандидата). Флаг `SW_EXIT_LATE`
   у входов Xray: Xray отвечает на рукопожатие SOCKS5 сразу, ещё не дозвонившись, поэтому итог у них — по ответу
   сервера (первые байты — отвечает; приложение отправило данные, а соединение закрылось без ответа — нет).
   Правила сайтов (домен с поддоменами, IP/подсеть; из подходящих — самый длинный домен / самая узкая подсеть, как
@@ -39,8 +43,8 @@
 - `src/hev-socks5-tunnel.c` — запуск/остановка «напрямую» вместе с туннелем; не поднялся «напрямую» — туннель не
   запускается; готовность туннеля — `sw_exits_ready`.
 - `src/hev-jni.c` — класс `io.github.sapronov_maks.shuntway.Native`: таблица выходов и правил (`setExit`,
-  `setAuto`, `reorderAuto`, `autoCurrent`, `autoDown`, `addSite`, `setSingle`, `setDirect`, `fails`), вызов
-  `Native.route`, конфиг строкой. `start` ждёт готовности туннеля (до 10 с) и честно отвечает, поднялся ли он.
+  `setAuto`, `reorderAuto`, `autoCurrent`, `autoDown`, `autoFailover`, `autoVerdict`, `addSite`, `setSingle`,
+  `setDirect`, `fails`), вызовы `Native.route` и `Native.suspect`, конфиг строкой. `start` ждёт готовности туннеля (до 10 с) и честно отвечает, поднялся ли он.
 - `src/core/src/hev-socks5-client.c` — рукопожатие SOCKS5 со временем подключения (10 с), а не простоя (300 с);
   так же HTTP CONNECT в `hev-socks5-session.c`.
 - `src/core/src/hev-socks5-misc.c` — кэш имён на 30 с (32 записи): «напрямую» получает имя сайта в каждой
