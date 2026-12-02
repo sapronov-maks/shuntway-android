@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -59,14 +60,14 @@ object Updater {
 
     fun lastChecked(ctx: Context): Long = prefs(ctx).getLong("checked", 0)
 
-    /** Запрос к GitHub (в фоновом потоке): самый свежий выпуск с файлом для этой архитектуры. */
-    private fun check(ctx: Context): Release? {
-        val c = URL("https://api.github.com/repos/$REPO/releases?per_page=10").openConnection() as HttpURLConnection
+    /** GET к API GitHub: тело ответа (не больше [MAX_API_BODY]). */
+    private fun api(path: String): String {
+        val c = URL("https://api.github.com/repos/$REPO/$path").openConnection() as HttpURLConnection
         c.connectTimeout = 15_000
         c.readTimeout = 15_000
         c.setRequestProperty("Accept", "application/vnd.github+json")
         c.setRequestProperty("User-Agent", "Shuntway-Android")
-        val body = try {
+        return try {
             if (c.responseCode != 200) throw IllegalStateException("GitHub ответил ${c.responseCode}")
             c.inputStream.use { inp ->
                 val b = inp.readNBytes(MAX_API_BODY + 1)
@@ -76,21 +77,44 @@ object Updater {
         } finally {
             c.disconnect()
         }
-        val list = JSONArray(body)
-        val want = abi()
+    }
+
+    /** Файл выпуска для этой архитектуры (черновики и предварительные — нет). */
+    private fun pick(rel: JSONObject, want: String): Release? {
+        if (rel.optBoolean("draft") || rel.optBoolean("prerelease")) return null
+        val assets = rel.optJSONArray("assets") ?: return null
         var best: Release? = null
-        for (i in 0 until list.length()) {
-            val rel = list.getJSONObject(i)
-            if (rel.optBoolean("draft") || rel.optBoolean("prerelease")) continue
-            val assets = rel.optJSONArray("assets") ?: continue
-            for (j in 0 until assets.length()) {
-                val a = assets.getJSONObject(j)
-                val m = APK.find(a.optString("name")) ?: continue
-                if (!m.groupValues[2].equals(want, ignoreCase = true)) continue
-                val code = versionKey(m.groupValues[1])
-                if (best == null || code > best.code) best = Release(code,
-                    rel.optString("name").ifBlank { rel.optString("tag_name") }.ifBlank { m.groupValues[1] },
-                    rel.optString("body"), a.optString("browser_download_url"))
+        for (j in 0 until assets.length()) {
+            val a = assets.getJSONObject(j)
+            val m = APK.find(a.optString("name")) ?: continue
+            if (!m.groupValues[2].equals(want, ignoreCase = true)) continue
+            val code = versionKey(m.groupValues[1])
+            if (best == null || code > best.code) best = Release(code,
+                rel.optString("name").ifBlank { rel.optString("tag_name") }.ifBlank { m.groupValues[1] },
+                rel.optString("body"), a.optString("browser_download_url"))
+        }
+        return best
+    }
+
+    /**
+     * Запрос к GitHub (в фоновом потоке): сначала «последний выпуск» (`releases/latest`) — он обновляется сразу;
+     * нет в нём файла для этой архитектуры или он не ответил — список последних 10 (его GitHub порой обновляет с
+     * задержкой, 02.12 — больше часа), из него — большая версия.
+     */
+    private fun check(ctx: Context): Release? {
+        val want = abi()
+        var err: Exception? = null
+        val latest = try { pick(JSONObject(api("releases/latest")), want) } catch (e: Exception) { err = e; null }
+        var best = latest
+        if (latest == null) {
+            try {
+                val list = JSONArray(api("releases?per_page=10"))
+                for (i in 0 until list.length()) {
+                    val r = pick(list.getJSONObject(i), want) ?: continue
+                    if (best == null || r.code > best.code) best = r
+                }
+            } catch (e: Exception) {
+                throw err ?: e
             }
         }
         val sp = prefs(ctx).edit().putLong("checked", System.currentTimeMillis())
