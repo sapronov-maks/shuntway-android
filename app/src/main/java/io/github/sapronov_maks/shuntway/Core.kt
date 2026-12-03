@@ -20,10 +20,15 @@ object Core {
     /** Вход Xray для одного выхода. */
     data class Inbound(val proxy: Proxy, val port: Int, val user: String, val pass: String)
 
-    private var controller: CoreController? = null
+    @Volatile private var controller: CoreController? = null
+    /** Входы, с которыми Xray реально запущен: нужны для перезапуска на тех же портах при смене сети. */
+    private var started: List<Inbound> = emptyList()
     private var inited = false
 
     val running: Boolean get() = controller?.isRunning == true
+
+    /** Xray должен работать (запущен или не поднялся при перезапуске — тогда следующий перезапуск попробует снова). */
+    val wanted: Boolean get() = started.isNotEmpty()
 
     private fun init(ctx: Context) {
         if (inited) return
@@ -54,10 +59,34 @@ object Core {
         if (inbounds.isEmpty()) return null
         return try {
             controller = launch(ctx, config(inbounds))
+            started = inbounds.toList()
             null
         } catch (e: Exception) {
             "Xray не запустился: ${e.message}"
         }
+    }
+
+    /**
+     * Перезапустить Xray на тех же входах (портах и логинах): сбрасывает пулы соединений к серверам
+     * (XMUX, gRPC, mux), оставшиеся на старой сети, без пересборки пересылки на C. Не поднялся — ещё одна попытка
+     * (порт мог не успеть освободиться); входы запоминаются и при неудаче: следующая смена сети попробует снова.
+     */
+    fun restart(ctx: Context): String? {
+        val list = started
+        if (list.isEmpty()) return null
+        stop()
+        started = list
+        var err: String? = null
+        for (attempt in 0..1) {
+            if (attempt > 0) Thread.sleep(300)
+            try {
+                controller = launch(ctx, config(list))
+                return null
+            } catch (e: Exception) {
+                err = e.message ?: e.javaClass.simpleName
+            }
+        }
+        return err
     }
 
     /** Примет ли Xray этот сервер: запустить один его вход и сразу остановить. null — да, иначе — ошибка. */
@@ -82,6 +111,7 @@ object Core {
     }
 
     fun stop() {
+        started = emptyList()
         val c = controller ?: return
         controller = null
         runCatching { c.stopLoop() }

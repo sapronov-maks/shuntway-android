@@ -180,30 +180,55 @@ class TunnelService : VpnService() {
         am.setInexactRepeating(android.app.AlarmManager.ELAPSED_REALTIME, first, DOWN_EVERY, pi)
     }
 
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private var netCb: ConnectivityManager.NetworkCallback? = null
     @Volatile private var lastNet: android.net.Network? = null
+    private val netDrop = Runnable {
+        work.execute {
+            if (!active || !Native.isRunning()) return@execute
+            // Сначала Xray: при закрытии сессий ниже приложения переподключатся сразу — в уже чистые пулы Xray.
+            val hadCore = Core.wanted
+            val err = if (hadCore) Core.restart(this@TunnelService) else null
+            Native.drop(-1)
+            when {
+                err != null -> Journal.add(this@TunnelService, true, "Сменилась сеть — Xray не перезапустился: $err")
+                hadCore -> Journal.add(this@TunnelService, false, "Сменилась сеть — Xray перезапущен, открытые соединения закрыты, приложения подключатся заново")
+                else -> Journal.add(this@TunnelService, false, "Сменилась сеть — открытые соединения закрыты, приложения подключатся заново")
+            }
+        }
+    }
+
+    /** Пауза склеивает частые сигналы при переключении сети в один сброс. */
+    private fun scheduleNetDrop() {
+        main.removeCallbacks(netDrop)
+        main.postDelayed(netDrop, NET_DROP_DELAY_MS)
+    }
 
     /**
-     * Сменилась сеть (Wi-Fi ↔ мобильная): соединения к серверам остались на старой и умерли молча — приложение
-     * висело бы, пока само не сдастся. Закрыть все сразу: приложения переподключатся по новой сети (решение 02.12).
+     * Сменилась или пропала сеть (Wi-Fi ↔ мобильная): соединения к серверам и пулы Xray (XMUX, gRPC, mux) остались на
+     * старой и умерли молча — приложение висело бы до таймаута. Через короткую паузу перезапускаем Xray на тех же
+     * входах и закрываем открытые сессии пересылки, чтобы приложения сразу переподключились по новой сети.
      */
     private fun listenNetwork(on: Boolean) {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
         if (on && netCb != null) return
-        netCb?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        main.removeCallbacks(netDrop)
+        val cm = getSystemService(ConnectivityManager::class.java)
+        netCb?.let { cb -> cm?.let { runCatching { it.unregisterNetworkCallback(cb) } } }
         netCb = null
         lastNet = null
-        if (!on) return
+        if (!on || cm == null) return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
                 val prev = lastNet
                 lastNet = network
                 if (prev == null || prev == network) return
-                work.execute {
-                    if (!active || !Native.isRunning()) return@execute
-                    Native.drop(-1)
-                    Journal.add(this@TunnelService, false, "Сменилась сеть — открытые соединения закрыты, приложения подключатся заново")
-                }
+                scheduleNetDrop()
+            }
+
+            override fun onLost(network: android.net.Network) {
+                // lastNet не обнуляем: если после потери поднимется другая сеть, onAvailable увидит смену и снова сбросит;
+                // если вернётся та же — сброс уже запланирован здесь.
+                if (lastNet == network) scheduleNetDrop()
             }
         }
         // Не «сеть по умолчанию»: у владельца VPN это сам VPN, и смена Wi-Fi ↔ мобильная под ним не видна
@@ -212,7 +237,7 @@ class TunnelService : VpnService() {
             .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
-        runCatching { cm.registerBestMatchingNetworkCallback(req, cb, android.os.Handler(android.os.Looper.getMainLooper())) }
+        runCatching { cm.registerBestMatchingNetworkCallback(req, cb, main) }
             .onSuccess { netCb = cb }
             .onFailure { Journal.add(this, true, "Смену сети не отследить: ${it.message ?: it.javaClass.simpleName}") }
     }
@@ -529,6 +554,8 @@ class TunnelService : VpnService() {
         internal const val CHANNEL_ALERT = "vpn_alert"
         /** Как часто сторож смотрит, жива ли служба (неточно, без пробуждений). */
         private const val DOWN_EVERY = 15 * 60_000L
+        /** Пауза перед сбросом при смене сети: склеивает частые сигналы. */
+        private const val NET_DROP_DELAY_MS = 500L
 
         internal fun workIntent(ctx: Context): PendingIntent = PendingIntent.getBroadcast(ctx, 0,
             Intent(ctx, WorkReceiver::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
