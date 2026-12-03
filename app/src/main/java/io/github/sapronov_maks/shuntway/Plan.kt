@@ -72,8 +72,7 @@ class Plan private constructor(
 
     /**
      * «Авто»: строка таблицы [exit] — группа [idx] C с кандидатами [cands] (строки таблицы, лучший первым).
-     * failover — уход с упавшего сервера с контрольной проверкой: у «Авто» всегда, кроме экономии батареи — при ней
-     * «Авто» замирает на текущем сервере (решение пользователя 02.12).
+     * failover — уход с упавшего сервера с контрольной проверкой (при экономии «Авто» выключено).
      */
     class Auto(val exit: Int, val idx: Int, val cands: IntArray, val autoId: String, val failover: Boolean,
                val decided: Long = 0)
@@ -124,8 +123,7 @@ class Plan private constructor(
              */
             fun autoOf(g: Group): Int = ids.getOrPut(g.autoId) {
                 if (autos.size >= 8) return BLOCK.also { warnings += "Слишком много «Авто» (больше 8)" }
-                // Экономия батареи: «Авто» замирает на текущем — остальные кандидаты не нужны (и входы Xray под них).
-                val chosen = g.autoCandidates().take(if (s.ecoOn) 1 else 16)
+                val chosen = g.autoCandidates().take(16)
                 if (chosen.isEmpty()) return BLOCK.also { warnings += "«${g.autoTitle}»: в группе нет серверов" }
                 // Места в таблице — на новых кандидатов и строку «Авто» разом, иначе не добавлять никого.
                 val fresh = chosen.count { it.id !in ids }
@@ -135,7 +133,7 @@ class Plan private constructor(
                 val cands = chosen.mapNotNull { ids[it.id] }.filter { it != BLOCK }.distinct()
                 if (cands.isEmpty()) return BLOCK.also { warnings += "«${g.autoTitle}»: в группе нет серверов" }
                 exits += Exit(Native.EXIT_AUTO, "", autos.size, "", "", g.autoTitle, g.autoId)
-                autos += Auto(exits.size - 1, autos.size, cands.toIntArray(), g.autoId, !s.ecoOn, g.autoDecided)
+                autos += Auto(exits.size - 1, autos.size, cands.toIntArray(), g.autoId, true, g.autoDecided)
                 exits.size - 1
             }
 

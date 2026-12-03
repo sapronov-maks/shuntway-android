@@ -240,6 +240,7 @@ object Subs {
      */
     fun merge(s: Settings, subId: String, f: Fetched, now: Long): Pair<Settings, Merged> {
         val sub = s.subs.firstOrNull { it.id == subId } ?: return s to Merged(0, 0, 0, 0)
+        val eco = s.ecoOn
         val newlyGone = mutableListOf<String>()
         val names = f.sections.map { it.name }
         val off = sub.off.filter { it in names }
@@ -278,10 +279,10 @@ object Subs {
             }
             val name = prev?.name ?: sec.name
             // «Авто» во всех разделах — включено у каждого, и у нового, с расписанием проверки как у подписки (В19). Иначе —
-            // как было; новый раздел: провайдер даёт автовыбор — «Авто» сразу включён (обновление выбор не трогает).
+            // как было; новый раздел: провайдер даёт автовыбор — «Авто» сразу включён (кроме экономии батареи).
             fresh += Group(gid, name, proxies, sub = subId, section = sec.name,
                 sameAs = sec.dupOf?.let { f.sections[it].name }.orEmpty(),
-                auto = sub.autoAll || (prev?.auto ?: sec.balancer), autoPick = prev?.autoPick.orEmpty(),
+                auto = sub.autoAll || (prev?.auto ?: (sec.balancer && !eco)), autoPick = prev?.autoPick.orEmpty(),
                 autoName = prev?.autoName.orEmpty(), autoCfg = if (sub.autoAll) sub.autoCfg else prev?.autoCfg ?: AutoCfg(),
                 autoChecked = prev?.autoChecked ?: 0, autoDecided = prev?.autoDecided ?: 0)
         }

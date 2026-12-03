@@ -82,6 +82,7 @@ internal fun serverKey(k: ProxyKind): String = when (k) {
 internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false, light: Boolean = false, then: (() -> Unit)? = null) {
     val todo = list.filter { it.id !in checking && !it.gone }.distinctBy { it.id }
     if (todo.isEmpty()) { then?.invoke(); return }
+    val vpnBefore = settings.vpnExitId()
     val copies = todo.groupBy { serverKey(it.kind) }
     val reps = copies.values.map { it.first() }
     checking += todo.map { it.id }
@@ -95,12 +96,17 @@ internal fun MainActivity.checkProxies(list: List<Proxy>, quiet: Boolean = false
     // подписки в главном потоке дважды в секунду давала рывки (критика 02.12).
     fun flush(final: Boolean = false) {
         flushAt = false
+        var s = settings
         if (done.isNotEmpty()) {
-            var s = settings
             done.forEach { (id, c) -> s = s.withCheck(id, c) }
             done.clear()
-            if (final) save(s, reload = false) else settings = s
-        } else if (final) save(settings, reload = false)
+        }
+        if (final) {
+            // Правило «Через VPN» без выбранного общего выхода берёт самый быстрый отвечавший — служба должна узнать.
+            val vpnNeed = s.vpnExitId() != vpnBefore &&
+                (s.apps.any { it.target == Target.Vpn } || s.sites.any { it.target == Target.Vpn })
+            save(s, reload = vpnNeed)
+        } else settings = s
         if (!isFinishing) refreshRows()
     }
     // c == null — проверить не дали (окно ушло в фон): итога нет, «проверка…» снимается.
@@ -434,7 +440,7 @@ private fun MainActivity.ecoHelp() {
         addView(text("Само приложение ничего не делает: работает только VPN и то, что вы нажимаете.", 14f, C.TEXT))
         addView(text("Перестанет работать само", 12f, C.MUTED, bold = true).apply { setPadding(0, dp(4), 0, 0) })
         listOf("обновление подписок — только кнопкой ⟳", "проверка серверов после обновления подписки",
-            "«Авто»: замирает на текущем сервере — без проверок (и при включении VPN) и без ухода с упавшего",
+            "«Авто» выключится везде; где оно выбрано, встанет сервер, на котором оно сейчас. Выключите экономию — «Авто» вернётся",
             "подсказка «прокси не отвечает» — узнать можно ⟳",
             "«Проверять и во сне»", "уведомление «VPN выключился»",
             "журнал соединений", "поиск новой версии — только кнопкой «Проверить»").forEach { s ->
@@ -444,8 +450,7 @@ private fun MainActivity.ecoHelp() {
             })
         }
         addView(text("Работает как обычно", 12f, C.MUTED, bold = true).apply { setPadding(0, dp(4), 0, 0) })
-        addView(text("VPN и правила; всё, что нажимаете сами (⟳, «Проверить все»): упал сервер «Авто» — ⟳ у группы " +
-            "выберет живой.", 14f, C.TEXT))
+        addView(text("VPN и правила; всё, что нажимаете сами (⟳, «Проверить все»).", 14f, C.TEXT))
         addView(text("Выключите экономию — вернутся прежние настройки. Включите одну из них сами — экономия выключится.", 13f, C.MUTED))
     }
     dialog = sheet("Экономия батареи", box, bottom = primary("Понятно") { dialog?.dismiss() })
@@ -453,14 +458,14 @@ private fun MainActivity.ecoHelp() {
 
 /** Включить / выключить экономию батареи — с подтверждением. */
 private fun MainActivity.ecoToggle() {
-    if (settings.ecoOn) confirm("Выключить экономию батареи?", "Вернутся настройки, что были до экономии: обновление " +
-        "подписок, проверка «Авто» по расписанию, уведомление «VPN выключился» и остальное.", "Выключить") {
-        save(settings.withoutEco())
+    if (settings.ecoOn) confirm("Выключить экономию батареи?", "Вернутся настройки, что были до экономии: «Авто» (и " +
+        "выходы, что были на нём), обновление подписок, уведомление «VPN выключился» и остальное.", "Выключить") {
+        save(settings.withoutEco(), ecoToggle = true)
         render()
-    } else confirm("Включить экономию батареи?", "Подписки будут обновляться только кнопкой ⟳; «Авто» замрёт на " +
-        "текущем сервере — без проверок и без ухода с упавшего; не будет уведомления «VPN выключился» и журнала " +
-        "соединений. VPN и правила работают как обычно.", "Включить") {
-        save(settings.withEco())
+    } else confirm("Включить экономию батареи?", "Подписки будут обновляться только кнопкой ⟳; не будет уведомления " +
+        "«VPN выключился» и журнала соединений. «Авто» выключится везде; где оно выбрано, встанет сервер, на котором " +
+        "оно сейчас. Выключите экономию — «Авто» вернётся. VPN и правила работают как обычно.", "Включить") {
+        save(settings.withEco(autoNow))
         render()
     }
 }
@@ -509,8 +514,9 @@ internal fun MainActivity.settingsView(): View = page {
                         setOnClickListener { ecoHelp() }
                     }, LinearLayout.LayoutParams(dp(22), dp(22)))
                 })
-                addView(text(if (eco) "Включена: подписки — только кнопкой ⟳, «Авто» замерло на текущем сервере, без уведомления " +
-                    "«VPN выключился», журнала соединений и поиска новой версии. VPN и правила — как обычно."
+                addView(text(if (eco) "Включена: подписки — только кнопкой ⟳, без уведомления «VPN выключился», " +
+                    "журнала соединений и поиска новой версии. «Авто» выключено везде; где оно было выбрано, встал " +
+                    "сервер, на котором оно было. Выключите экономию — «Авто» вернётся. VPN и правила — как обычно."
                     else "Приложение не будет делать ничего само, кроме VPN. Нажмите — спросит подтверждение.", 12f, C.MUTED))
             }, lp(0, WRAP_CONTENT, 1f))
             addView(FrameLayout(context).apply {

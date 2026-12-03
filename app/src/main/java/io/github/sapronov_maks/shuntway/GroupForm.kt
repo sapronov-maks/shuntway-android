@@ -89,13 +89,25 @@ internal fun MainActivity.groupFormView(g: Group): View {
                     "Поменять — в настройках подписки.", 12f, C.MUTED))
                 addView(text("Настройки подписки", 14f, C.ACCENT, bold = true).apply {
                     setPadding(0, dp(6), 0, dp(2))
-                    setOnClickListener { form = { subFormView(sub) }; render() }
+                    setOnClickListener {
+                        // Не терять введённое имя группы перед переходом в форму подписки.
+                        val cur = settings.groups.firstOrNull { it.id == g.id }
+                        val n = name.text.toString().trim()
+                        if (cur != null && n.isNotEmpty() && n != cur.name) {
+                            save(settings.copy(groups = settings.groups.map { if (it.id == cur.id) it.copy(name = n) else it }))
+                        }
+                        val freshSub = settings.subs.firstOrNull { it.id == g.sub } ?: sub
+                        form = { subFormView(freshSub) }
+                        render()
+                    }
                 })
             })
         } else {
             body.addView(checkRow("Автовыбор", if (auto) AUTO_NOTE
                 else "Включите — в группе появится «Авто»: лучший сервер группы, уходит с упавшего сам.", auto, warnOn = false) {
-                auto = !auto; fill()
+                auto = !auto
+                if (!auto) cfg = cfg.copy(check = false)
+                fill()
             })
             if (auto) body.addView(vbox(8).also { box -> autoCfgBlock(box, { cfg }) { cfg = it } })
         }
@@ -114,20 +126,28 @@ internal fun MainActivity.groupFormView(g: Group): View {
         })
         addView(scroll(body), lp(MATCH_PARENT, 0, 1f))
         addView(primary("Сохранить") {
-            val n = name.text.toString().trim().ifEmpty { g.name }
+            val cur = settings.groups.firstOrNull { it.id == g.id }
+            if (cur == null) { form = null; render(); return@primary }
+            val n = name.text.toString().trim().ifEmpty { cur.name }
+            val curLocked = settings.subs.firstOrNull { it.id == cur.sub }?.autoAll == true
             fun apply(s0: Settings) {
+                val nextAuto = if (curLocked) true else auto
                 var s = s0.copy(groups = s0.groups.map {
-                    if (it.id == g.id) it.copy(name = n, auto = if (locked) true else auto, autoCfg = if (locked) it.autoCfg else cfg) else it
+                    if (it.id == cur.id) it.copy(
+                        name = n,
+                        auto = nextAuto,
+                        autoCfg = if (curLocked) it.autoCfg else if (nextAuto) cfg else cfg.copy(check = false),
+                    ) else it
                 })
-                if (!auto && g.auto && !locked) s = s.withoutProxy(g.autoId)
+                if (!nextAuto && cur.auto) s = s.withoutProxy(cur.autoId)
                 save(s)
-                if (draftVpn == g.autoId && !auto) draftVpn = null
+                if (draftVpn == cur.autoId && !nextAuto) draftVpn = null
                 form = null
                 render()
             }
             // Выключили «Авто», а оно выбрано — правила на него станут «Без правила»: спросить.
-            if (!locked && g.auto && !auto && g.autoId in settings.referencedIds())
-                confirm("Выключить «Авто» группы «${g.name}»?", "Оно сейчас выбрано: правила на него станут «Без правила».", "Выключить") { apply(settings) }
+            if (!curLocked && cur.auto && !auto && cur.autoId in settings.referencedIds())
+                confirm("Выключить «Авто» группы «${cur.name}»?", "Оно сейчас выбрано: правила на него станут «Без правила».", "Выключить") { apply(settings) }
             else apply(settings)
         }, lp())
     }

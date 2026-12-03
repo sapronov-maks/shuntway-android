@@ -61,10 +61,10 @@ The interface is in Russian.
 - **Notification icon**: off by default (Android shows its VPN key anyway); can be turned on in Settings.
 - **Battery saver** (Settings, with confirmation): turns off everything the app does by itself — scheduled
   subscription updates and the check after them, "Check while asleep", the "VPN turned off" notification, the
-  connection log and the new-version search; Auto freezes on its current server (no checks, also when the VPN is
-  turned on, and no failover — ⟳ on the group picks a live one); forwarding does not even count failures. The VPN
-  and rules keep working. Turn it off and the
-  previous settings return.
+  connection log and the new-version search; Auto is turned off everywhere, and wherever Auto was selected, its
+  current server takes its place. The VPN and rules keep working. Turn battery saver off with its switch and the
+  previous settings (including Auto) return; turning any of those settings or Auto back on yourself turns battery
+  saver off without restoring the rest.
 - **Quiet**: no other background work; "direct" without site rules bypasses the VPN completely.
 - HTTP and SOCKS5 forwarding is done in C (a fork of [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel)),
   so the VPN service stays small: about 24 MB without Xray.

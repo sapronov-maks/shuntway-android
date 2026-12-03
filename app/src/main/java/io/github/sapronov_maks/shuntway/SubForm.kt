@@ -32,6 +32,8 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
     // «Авто» по разделам (п. 6 отзыва 02.12; на ПК — «Выход «Авто» во всех разделах» и переключатель у раздела).
     val subGroups = settings.groups.filter { sub != null && it.sub == sub.id }
     val autoOn = subGroups.filter { it.auto }.map { it.section }.toMutableSet()
+    val refs = settings.referencedIds()
+    val usedAuto = subGroups.filter { it.autoId in refs }.map { it.section }.toSet()
     // «Авто» во всех разделах (с расписанием проверки) и проверка после обновления (В19).
     var autoAll = sub?.autoAll ?: false
     var cfg = sub?.autoCfg ?: AutoCfg()
@@ -49,8 +51,46 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
     val hwid = field(sub?.hwid ?: Subs.defaultHwid(this), "", mono = true)
     val err = text("", 13f, C.BAD)
     val body = vbox(14)
+    val autoBox = vbox(8)
+    val taken = subGroups.map { it.section }.toSet()
+    fun hasAuto(): Boolean = autoAll || sub?.sections.orEmpty().any { it in taken && it !in off && it in autoOn }
+    lateinit var fill: () -> Unit
 
-    fun fill() {
+    fun fillAuto() {
+        val anyAuto = hasAuto()
+        autoBox.removeAllViews()
+        autoBox.addView(text("Проверка серверов и «Авто»", 12f, C.MUTED))
+        autoBox.addView(vbox {
+            background = shape(C.BG, 14, C.BORDER)
+            clipToOutline = true
+            if (anyAuto) {
+                addView(checkRow("Проверять «Авто» после обновления",
+                    "Сразу после обновления — проверка разделов, чьё «Авто» выбрано (только они, не все серверы): «Авто» " +
+                        "берёт лучший из нового списка. Засчитывается как проверка по расписанию.", checkAfter, warnOn = false) {
+                    checkAfter = !checkAfter; fillAuto()
+                }.apply { pad(14, 10) })
+                addView(divider())
+            }
+            addView(checkRow("«Авто» во всех разделах",
+                if (autoAll) "У всех разделов, и у новых, есть «Авто» (уходит с упавшего сервера сам), проверка по " +
+                    "расписанию — как ниже. В разделе его не выключить."
+                else "Выключено — «Авто» у каждого раздела своё (столбец «Автовыбор» ниже, настройки — у группы).",
+                autoAll, warnOn = false) {
+                autoAll = !autoAll
+                if (!autoAll) {
+                    cfg = cfg.copy(check = false)
+                    autoOn.clear()
+                    autoOn += usedAuto
+                }
+                fill()
+            }.apply { pad(14, 10) })
+        })
+        if (autoAll || (anyAuto && checkAfter)) autoBox.addView(vbox(8).also { box ->
+            autoCfgBlock(box, { cfg }, kindOnly = !autoAll, needKind = anyAuto && checkAfter) { cfg = it }
+        })
+    }
+
+    fill = {
         body.removeAllViews()
         if (sub == null) body.addView(addTabs(2))
         body.addView(labeled("Ссылка подписки", url.detached()))
@@ -92,29 +132,11 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
                 "подошёл), и кнопкой ⟳.", 12f, C.MUTED))
         })
 
-        body.addView(vbox(8) {
-            addView(text("Проверка серверов и «Авто»", 12f, C.MUTED))
-            addView(vbox {
-                background = shape(C.BG, 14, C.BORDER)
-                clipToOutline = true
-                addView(checkRow("Проверять «Авто» после обновления",
-                    "Сразу после обновления — проверка разделов, чьё «Авто» выбрано (только они, не все серверы): «Авто» " +
-                        "берёт лучший из нового списка. Засчитывается как проверка по расписанию.", checkAfter, warnOn = false) { checkAfter = !checkAfter; fill() }
-                    .apply { pad(14, 10) })
-                addView(divider())
-                addView(checkRow("«Авто» во всех разделах",
-                    if (autoAll) "У всех разделов, и у новых, есть «Авто» (уходит с упавшего сервера сам), проверка по " +
-                        "расписанию — как ниже. В разделе его не выключить."
-                    else "Выключено — «Авто» у каждого раздела своё (столбец «Автовыбор» ниже, настройки — у группы).",
-                    autoAll, warnOn = false) { autoAll = !autoAll; fill() }.apply { pad(14, 10) })
-            })
-            if (autoAll || checkAfter) addView(vbox(8).also { box ->
-                autoCfgBlock(box, { cfg }, kindOnly = !autoAll, needKind = checkAfter) { cfg = it }
-            })
-        })
+        fillAuto()
+        body.addView(autoBox.detached())
 
         val sections = sub?.sections.orEmpty()
-        if (sections.isNotEmpty()) body.addView(sectionsTable(sections, subGroups, off, autoOn) { autoAll })
+        if (sections.isNotEmpty()) body.addView(sectionsTable(sections, subGroups, off, autoOn, usedAuto, { autoAll }) { fillAuto() })
         if (sub != null && sub.info.title.isNotEmpty()) body.addView(vbox(4) {
             background = shape(C.SURFACE, 12, C.BORDER)
             pad(12)
@@ -132,9 +154,11 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
         val u = url.text.toString().trim()
         if (!(u.startsWith("https://") || u.startsWith("http://"))) { err.text = "Ссылка должна начинаться с https://"; return null }
         if (client == "custom" && ua.text.isBlank()) { err.text = "Впишите User-Agent"; return null }
-        val base = sub ?: Subscription(id = "sub" + Ids.next(), url = u)
+        val cur = sub?.let { settings.subs.firstOrNull { x -> x.id == it.id } }
+        val base = cur ?: sub ?: Subscription(id = "sub" + Ids.next(), url = u)
         return base.copy(url = u, client = client, userAgent = ua.text.toString().trim(), hwid = hwid.text.toString().trim(),
-            every = every, off = off.toList(), autoAll = autoAll, autoCfg = cfg, checkAfter = checkAfter)
+            every = every, off = off.toList(), autoAll = autoAll, autoCfg = if (autoAll) cfg else cfg.copy(check = false),
+            checkAfter = if (hasAuto()) checkAfter else false)
     }
 
     return vbox(12) {
@@ -160,23 +184,69 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
                     }
                 }
             }, LinearLayout.LayoutParams(dp(120), WRAP_CONTENT))
-            addView(primary("Сохранить и обновить") {
+            addView(primary("Сохранить") {
                 val s = build() ?: return@primary
-                val offChanged = sub != null && s.off.toSet() != sub.off.toSet()
-                var next = settings.copy(subs = if (sub == null) settings.subs + s else settings.subs.map { if (it.id == s.id) s else it })
-                // «Авто» во всех разделах — у всех загруженных разделов (новые получат при обновлении).
-                if (s.autoAll) autoOn += subGroups.map { it.section }
-                // «Авто» разделов: выключенное — убрать из правил и общего выхода (станут «Без правила»).
-                val autoChanged = subGroups.any { it.auto != (it.section in autoOn) }
-                subGroups.filter { it.auto && it.section !in autoOn }.forEach { g -> next = next.withoutProxy(g.autoId) }
-                next = next.copy(groups = next.groups.map { g -> if (g.sub == s.id && subGroups.any { it.id == g.id }) g.copy(auto = g.section in autoOn) else g })
-                // Снятые галочки — разделы уходят сразу (как «Не брать этот раздел»); отмеченные вернутся при обновлении.
-                if (offChanged) next.groups.filter { it.sub == s.id && it.section in s.off }.forEach { g -> next = next.withoutGroup(g) }
-                next = next.withSubAuto(s.id)
-                save(next, reload = offChanged || autoChanged)
-                form = null
-                render()
-                updateSub(s.id, manual = true)
+                val knownIds = subGroups.map { it.id }.toSet()
+                fun commit() {
+                    val cur = sub?.let { settings.subs.firstOrNull { x -> x.id == it.id } } ?: sub
+                    val curGroups = if (sub == null) emptyList() else settings.groups.filter { it.sub == sub.id }
+                    val offChanged = cur != null && s.off.toSet() != cur.off.toSet()
+                    val needFetch = cur == null || cur.updated == 0L ||
+                        s.url != cur.url || s.client != cur.client ||
+                        (s.client == "custom" && s.userAgent != cur.userAgent) ||
+                        s.hwid != cur.hwid || cur.off.any { it !in s.off }
+                    var next = settings.copy(subs = if (sub == null) settings.subs + s else settings.subs.map { if (it.id == s.id) s else it })
+                    // «Авто» во всех разделах — у всех загруженных разделов (новые получат при обновлении).
+                    if (s.autoAll) autoOn += curGroups.map { it.section }
+                    // «Авто» разделов: выключенное — убрать из правил и общего выхода (станут «Без правила»).
+                    val autoChanged = curGroups.any { g ->
+                        val target = if (s.autoAll) true else if (g.id in knownIds) g.section in autoOn else g.auto
+                        g.auto != target
+                    }
+                    curGroups.filter { g -> g.auto && !s.autoAll && g.id in knownIds && g.section !in autoOn }
+                        .forEach { g -> next = next.withoutProxy(g.autoId) }
+                    next = next.copy(groups = next.groups.map { g ->
+                        if (g.sub == s.id && (s.autoAll || g.id in knownIds)) {
+                            val on = s.autoAll || g.section in autoOn
+                            g.copy(auto = on, autoCfg = if (on) g.autoCfg else g.autoCfg.copy(check = false))
+                        } else g
+                    })
+                    // Снятые галочки — разделы уходят сразу (как «Не брать этот раздел»); отмеченные вернутся при обновлении.
+                    if (offChanged) next.groups.filter { it.sub == s.id && it.section in s.off }.forEach { g -> next = next.withoutGroup(g) }
+                    next = next.withSubAuto(s.id)
+                    save(next, reload = offChanged || autoChanged)
+                    form = null
+                    render()
+                    if (needFetch) updateSub(s.id, manual = true) else toast("Сохранено")
+                }
+                // Снятие «Показывать» или «Автовыбор» убирает выходы с правилами или общим выходом — сначала спросить.
+                val cur = sub?.let { settings.subs.firstOrNull { x -> x.id == it.id } } ?: sub
+                val curGroups = if (sub == null) emptyList() else settings.groups.filter { it.sub == sub.id }
+                val offChanged = cur != null && s.off.toSet() != cur.off.toSet()
+                val droppedGroups = if (offChanged) curGroups.filter { it.section in s.off } else emptyList()
+                val droppedAutos = curGroups.filter { g -> g.auto && !s.autoAll && g.id in knownIds && g.section !in autoOn && g.section !in s.off }
+                val droppedIds = buildSet {
+                    droppedAutos.forEach { add(it.autoId) }
+                    droppedGroups.forEach { g -> g.proxies.forEach { add(it.id) }; add(g.autoId) }
+                }
+                val affected = if (droppedIds.isEmpty()) emptyList() else buildList {
+                    if (settings.vpn in droppedIds) add(Use.Phone)
+                    settings.apps.filter { (it.target as? Target.Via)?.proxyId in droppedIds }.forEach { add(Use.App(it.pkg)) }
+                    settings.sites.filter { (it.target as? Target.Via)?.proxyId in droppedIds }.forEach { add(Use.Site(it.pattern)) }
+                }
+                if (affected.isNotEmpty()) {
+                    val refsNow = settings.referencedIds()
+                    val hitGroups = droppedGroups.filter { g -> g.autoId in refsNow || g.proxies.any { it.id in refsNow } }
+                    val hitAutos = droppedAutos.filter { it.autoId in refsNow }
+                    val askTitle = when {
+                        hitGroups.isEmpty() && hitAutos.size == 1 -> "Выключить «Авто» раздела «${hitAutos[0].name}»?"
+                        hitGroups.isEmpty() -> "Выключить «Авто» выбранных разделов?"
+                        hitAutos.isEmpty() && hitGroups.size == 1 -> "Выключить раздел «${hitGroups[0].name}»?"
+                        hitAutos.isEmpty() -> "Выключить выбранные разделы?"
+                        else -> "Выключить выбранные разделы и «Авто»?"
+                    }
+                    confirm(askTitle, "Сейчас выбрано: ${useText(affected)}. Правила станут «Без правила».", "Сохранить") { commit() }
+                } else commit()
             }, lp(0, WRAP_CONTENT, 1f))
         })
     }
@@ -188,7 +258,8 @@ internal fun MainActivity.subFormView(sub: Subscription?): View {
  * обновлением — оно у подписки целиком, выше. Строка «Все разделы» — весь столбец разом. Отметки меняются на месте.
  */
 private fun MainActivity.sectionsTable(sections: List<String>, subGroups: List<Group>, off: MutableSet<String>,
-                                       autoOn: MutableSet<String>, autoAll: () -> Boolean): View = vbox(8) {
+                                       autoOn: MutableSet<String>, usedAuto: Set<String>, autoAll: () -> Boolean,
+                                       onChange: () -> Unit): View = vbox(8) {
     val taken = subGroups.map { it.section }.toSet()
     val refresh = mutableListOf<() -> Unit>()
     fun refreshAll() = refresh.forEach { it() }
@@ -244,17 +315,24 @@ private fun MainActivity.sectionsTable(sections: List<String>, subGroups: List<G
         })
         addView(divider())
         // «Все разделы»: весь столбец разом.
-        val autoAble = { taken.filter { it !in off } }
+        val autoAble = { sections.filter { it in taken && it !in off } }
         addView(row("Все разделы", { "" },
             show = { sections.none { it in off } },
-            auto = { if (autoAll()) true else autoAble().takeIf { it.isNotEmpty() }?.all { it in autoOn } },
-            onShow = { if (sections.none { it in off }) off += sections else off.clear(); refreshAll() },
+            auto = {
+                val a = autoAble()
+                if (a.isEmpty()) null else if (autoAll()) true else a.all { it in autoOn }
+            },
+            onShow = { if (sections.none { it in off }) off += sections else off.clear(); refreshAll(); onChange() },
             onAuto = {
-                val a = if (autoAll()) emptyList() else autoAble()
-                if (autoAll()) toast("«Авто» во всех разделах — как у подписки (переключатель выше)")
-                if (a.isNotEmpty()) {
-                    if (a.all { it in autoOn }) autoOn -= a.toSet() else autoOn += a
-                    refreshAll()
+                val a = autoAble()
+                when {
+                    a.isEmpty() -> toast("Нет загруженных разделов для автовыбора")
+                    autoAll() -> toast("«Авто» во всех разделах — как у подписки (переключатель выше)")
+                    else -> {
+                        if (a.all { it in autoOn }) autoOn -= a.toSet() else autoOn += a
+                        refreshAll()
+                        onChange()
+                    }
                 }
             }, head = true))
         sections.forEach { name ->
@@ -262,18 +340,21 @@ private fun MainActivity.sectionsTable(sections: List<String>, subGroups: List<G
             // Переименованный раздел — под своим именем, исходное — в подписи.
             val shown = subGroups.firstOrNull { it.section == name }?.name ?: name
             addView(row(shown, {
-                listOfNotNull(if (shown != name) "раздел «$name»" else null,
-                    if (name !in taken && name !in off) "появится после сохранения" else null).joinToString(" · ")
+                listOfNotNull(
+                    if (shown != name) "раздел «$name»" else null,
+                    if (name !in taken && name !in off) "появится после сохранения" else null,
+                    if (!autoAll() && name in usedAuto && name in autoOn && name !in off) "выбрано в правилах" else null,
+                ).joinToString(" · ")
             },
                 show = { name !in off },
                 auto = { if (name in off || name !in taken) null else autoAll() || name in autoOn },
-                onShow = { if (name in off) off -= name else off += name; refreshAll() },
+                onShow = { if (name in off) off -= name else off += name; refreshAll(); onChange() },
                 onAuto = {
                     when {
                         autoAll() && name !in off && name in taken -> toast("«Авто» во всех разделах — как у подписки (переключатель выше)")
                         name in off -> toast("Раздел не показывается: автовыбор ему не нужен")
                         name !in taken -> toast("Раздел ещё не загружен: автовыбор можно будет включить после сохранения")
-                        else -> { if (name in autoOn) autoOn -= name else autoOn += name; refreshAll() }
+                        else -> { if (name in autoOn) autoOn -= name else autoOn += name; refreshAll(); onChange() }
                     }
                 }))
         }

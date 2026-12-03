@@ -104,8 +104,7 @@ internal fun MainActivity.useText(list: List<Use>): String {
  * Включённый прокси не бывает «не проверен»: при включении и «Переключить» — проверка (один запрос через
  * каждый), при открытии окна — тех, что ещё ни разу не проверялись. В фоне ничего не проверяется.
  * toBest — «Авто» (id выходов), которые после проверки сразу на лучший, даже если текущий отвечает (при «Включить» —
- * все; решение пользователя 02.12); остальные — по обычной логике. Экономия батареи — ничего не проверять: «Авто»
- * замерло на текущем сервере.
+ * все; решение пользователя 02.12); остальные — по обычной логике. Экономия батареи — ничего не проверять.
  */
 internal fun MainActivity.checkActive(onlyUnchecked: Boolean = false, toBest: Set<String> = emptySet(),
                                       quick: Boolean = false) {
@@ -171,14 +170,27 @@ internal fun MainActivity.checkDueAutos() {
         .forEach { checkGroup(it, light = it.autoCfg.light, quiet = true) }
 }
 
-/** Строка проверки прокси: IP · страна · отклик / не отвечает / не проверялся. */
+/** Флаг (региональные индикаторы Unicode) + код страны («🇺🇸 US»); не две латинские буквы — без флага. */
+private fun countryTag(code: String): String {
+    val c = code.trim().uppercase(java.util.Locale.ROOT)
+    if (c.isEmpty()) return ""
+    if (c.length == 2 && c[0] in 'A'..'Z' && c[1] in 'A'..'Z') {
+        val a = Character.toChars(0x1F1E6 + (c[0] - 'A'))
+        val b = Character.toChars(0x1F1E6 + (c[1] - 'A'))
+        return "${String(a)}${String(b)} $c"
+    }
+    return c
+}
+
+/** Строка проверки прокси: отклик · флаг код · IP / не отвечает / не проверялся. */
 internal fun MainActivity.checkLine(p: Proxy): String {
     if (p.id in checking) return "проверка…"
     val c = p.check
     return when {
         c == null -> if (p.kind.core) "через Xray · не проверялся" else "${p.kind.address}:${p.kind.port} · не проверялся"
         !c.ok -> "не отвечает · ${c.at}"
-        else -> listOf(c.ip, Checker.country(c.country), "${c.ms} мс").filter { it.isNotEmpty() }.joinToString(" · ")
+        else -> listOf(if (c.ms > 0) "${c.ms} мс" else "", countryTag(c.country), c.ip.trim())
+            .filter { it.isNotEmpty() }.joinToString(" · ")
     }
 }
 
@@ -320,7 +332,11 @@ private fun MainActivity.homeBody(on: Boolean, s: Settings): View {
             }
             addView(field, lp(0, dp(44), 1f))
             actions += iconAction(R.drawable.ic_refresh, "Проверить все") {
-                checkProxies(s.proxies.filter { it.matches(homeQuery.trim().lowercase()) && it.passes(homeFilter) })
+                val q = homeQuery.trim().lowercase()
+                val list = settings.proxies.filter { it.matches(q) && it.passes(homeFilter) }
+                val checked = list.map { it.id }.toSet()
+                val autos = settings.groups.filter { it.auto && it.proxies.any { p -> !p.gone && p.id in checked } }.map { it.id }.toSet()
+                checkProxies(list) { if (autos.isNotEmpty()) autoAfterCheck(autos) }
             }
             actions += iconAction(R.drawable.ic_plus, "Добавить прокси") { pasteSheet() }
             actions.forEach { addView(it, LinearLayout.LayoutParams(dp(44), dp(44))) }
@@ -578,8 +594,7 @@ private fun MainActivity.exitRows(box: LinearLayout, on: Boolean, pm: PickMode? 
         // Под названием группы — «Авто» и его расписание проверки (В19: «где пометка у группы, что авто включено?»).
         val note = listOfNotNull(
             if (g.sameAs.isNotEmpty()) "те же серверы, что «${s.groups.firstOrNull { it.sub == g.sub && it.section == g.sameAs }?.name ?: g.sameAs}»" else null,
-            if (!g.auto) null else "Авто · " + if (s.ecoOn) "замерло: экономия батареи"
-                else g.autoCfg.text.replaceFirstChar { it.lowercase() }).joinToString(" · ")
+            if (!g.auto) null else "Авто · " + g.autoCfg.text.replaceFirstChar { it.lowercase() }).joinToString(" · ")
         section(g.name, g.id, g, list, note, check = { checkGroup(g) })
     }
     // Подписка без групп (ещё не скачалась или ошибка) — её строка всё равно видна (в окне выбора — незачем).
@@ -790,7 +805,7 @@ private fun MainActivity.exitRow(p: Proxy, on: Boolean, use: List<Use>?, pm: Pic
             background = pressable(ColorDrawable(0), 0)
             val dot = dot(dotColor(p))
             addView(dot)
-            val line = text(rowLine(p, general), 12f, if (p.gone || p.check?.ok == false) C.WARN else C.MUTED, mono = true, lines = 1)
+            val line = text(rowLine(p, general), 12f, if (p.gone || p.check?.ok == false) C.WARN else C.MUTED, lines = 1)
             addView(vbox(3) {
                 addView(hbox(6) {
                     addView(text(p.title, 15f, bold = true, lines = 1))
@@ -932,8 +947,8 @@ internal fun MainActivity.goneDialog(p: Proxy) {
         s.sites.filter { (it.target as? Target.Via)?.proxyId == p.id }.forEach { add(Use.Site(it.pattern)) }
     }
     var dialog: android.app.Dialog? = null
-    fun done(to: String?) {
-        var n = settings.moveExit(p.id, to)
+    fun done(to: String?, base: Settings = settings) {
+        var n = base.moveExit(p.id, to)
         n = n.withoutProxy(p.id)
         save(n)
         GoneAsk.remove(this, p.id)
@@ -965,8 +980,8 @@ internal fun MainActivity.goneDialog(p: Proxy) {
             clipToOutline = true
             if (g != null && live) {
                 addView(act("На «Авто» раздела «${g.name}»", if (g.auto) "лучший сервер раздела" else "включит «Авто» в разделе") {
-                    settings = settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(auto = true) else it })
-                    done(g.autoId)
+                    val base = settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(auto = true) else it })
+                    done(g.autoId, base)
                 })
                 addView(divider())
             }
@@ -1020,7 +1035,7 @@ internal fun MainActivity.groupMenu(g: Group) {
                 2 -> toggleAuto(g)
                 3 -> ask("Название группы", g.name, "Сохранить") { n ->
                     if (n.isNotEmpty()) {
-                        save(settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(name = n) else it }), reload = false)
+                        save(settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(name = n) else it }))
                         render()
                     }
                 }
@@ -1034,18 +1049,44 @@ internal fun MainActivity.groupMenu(g: Group) {
 
 /** Раздел подписки: проверить, переименовать (обновление имя не трогает), не брать раздел. */
 private fun MainActivity.subGroupMenu(g: Group) {
+    val autoLocked = g.auto && settings.subs.any { it.id == g.sub && it.autoAll }
+    val items = listOf(
+        "Проверить группу" to "",
+        "Настройки группы и «Авто»" to "",
+        (if (g.auto) "Автовыбор: выключить" else "Автовыбор: включить") to
+            if (autoLocked) "задано подпиской: «Авто» во всех разделах" else "",
+        "Переименовать" to "",
+        "Обновить подписку" to "",
+        "Не брать этот раздел" to "",
+    )
+    val adapter = object : android.widget.BaseAdapter() {
+        override fun getCount() = items.size
+        override fun getItem(i: Int) = items[i]
+        override fun getItemId(i: Int) = i.toLong()
+        override fun getView(i: Int, convertView: View?, parent: android.view.ViewGroup?): View {
+            val (title, note) = items[i]
+            val dim = i == 2 && autoLocked
+            return vbox(2) {
+                pad(24, 12, 24, 12)
+                minimumHeight = dp(48)
+                gravity = Gravity.CENTER_VERTICAL
+                alpha = if (dim) 0.45f else 1f
+                addView(text(title, 15f, C.TEXT))
+                if (note.isNotEmpty()) addView(text(note, 12f, C.MUTED))
+            }
+        }
+    }
     android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
         .setTitle(g.name)
-        .setItems(arrayOf("Проверить группу", "Настройки группы и «Авто»", if (g.auto) "Автовыбор: выключить" else "Автовыбор: включить",
-            "Переименовать", "Обновить подписку", "Не брать этот раздел")) { _, which ->
+        .setAdapter(adapter) { _, which ->
             when (which) {
                 0 -> checkGroup(g)
                 1 -> { form = { groupFormView(g) }; render() }
-                2 -> if (g.auto && settings.subs.any { it.id == g.sub && it.autoAll })
-                    toast("У подписки «Авто» во всех разделах — выключается в настройках подписки") else toggleAuto(g)
+                2 -> if (autoLocked) toast("У подписки «Авто» во всех разделах — выключается в настройках подписки")
+                    else toggleAuto(g)
                 3 -> ask("Название группы", g.name, "Сохранить") { n ->
                     if (n.isNotEmpty()) {
-                        save(settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(name = n) else it }), reload = false)
+                        save(settings.copy(groups = settings.groups.map { if (it.id == g.id) it.copy(name = n) else it }))
                         render()
                     }
                 }
@@ -1077,7 +1118,6 @@ private fun MainActivity.autoLine(g: Group): String {
         now == null -> "в группе нет серверов"
         now.check?.ok == true -> "сейчас ${now.title} · ${now.check.ms} мс"
         now.check != null -> "сейчас ${now.title} · не ответил при проверке"
-        s.ecoOn -> "сейчас ${now.title} · не проверен"
         else -> "сейчас ${now.title} · проверится при включении"
     }
 }
@@ -1120,7 +1160,7 @@ private fun MainActivity.autoRow(g: Group, on: Boolean, use: List<Use>?, outside
                 if (use != null) addView(if (gone && on) text("блок: " + useText(use), 12f, C.WARN, lines = 1) else useLine(use, live))
             }, lp(0, WRAP_CONTENT, 1f))
             contentDescription = "${g.autoTitle}: лучший из группы «${g.name}», ${line.text}"
-            if (pm != null) setOnClickListener { pm.pick(g.autoId) }
+            if (pm != null) setOnClickListener { if (gone || settings.isGone(g.autoId)) toast("Этого раздела больше нет в подписке") else pm.pick(g.autoId) }
             else {
                 setOnClickListener { if (settings.isGone(g.autoId)) goneSectionDialog(g) else pickDraft(g.autoId) }
                 // Долгое нажатие — где бы «Авто» ни стояло (группа, «Часто используемые», «Назначенные»): В7.
@@ -1165,7 +1205,7 @@ private fun MainActivity.toggleAuto(g: Group) {
     val used = g.autoId in settings.referencedIds()
     fun off() {
         val s = settings.withoutProxy(g.autoId)
-        save(s.copy(groups = s.groups.map { if (it.id == g.id) it.copy(auto = false) else it }))
+        save(s.copy(groups = s.groups.map { if (it.id == g.id) it.copy(auto = false, autoCfg = it.autoCfg.copy(check = false)) else it }))
         if (draftVpn == g.autoId) draftVpn = null
         render()
     }

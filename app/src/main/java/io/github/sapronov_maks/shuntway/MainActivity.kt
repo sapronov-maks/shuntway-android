@@ -195,7 +195,7 @@ class MainActivity : Activity() {
             Journal.add(this, false, "Приложение обновлено — VPN включён снова (при открытии)")
             startVpn()
         }
-        render()
+        if (form == null) render()
         if (intent?.action == ACTION_TURN_ON) {
             intent = Intent(this, MainActivity::class.java)
             if (!vpnOn()) startVpn()
@@ -425,8 +425,8 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Сохранить настройки; reload — перечитать в службе VPN, если она работает. */
-    fun save(s: Settings, reload: Boolean = true) {
+    /** Сохранить настройки; reload — перечитать в службе VPN, если она работает; ecoToggle — явное выключение экономии. */
+    fun save(s: Settings, reload: Boolean = true, ecoToggle: Boolean = false) {
         // Окно уже закрыто, а служба VPN за это время записала свои итоги (обновила подписку) — её настройки новее:
         // запоздалое (итог проверки из фона окна) не затирает их.
         if (paused && Store.stamp(this) != storeStamp) {
@@ -439,8 +439,9 @@ class MainActivity : Activity() {
         var s = s
         // Экономия батареи или сроки работы в фоне поменялись — служба должна узнать, даже если для пересылки
         // ничего не изменилось (критика 02.12, №2: «Искать новую версию», расписание подписки).
-        val mustTell = settings.ecoOn != s.ecoOn || Work.nextDue(settings) != Work.nextDue(s)
-        if (settings.ecoOn && !s.ecoOn && s.ecoBack != null) {
+        val dueChanged = Work.nextDue(settings) != Work.nextDue(s)
+        val mustTell = settings.ecoOn != s.ecoOn || dueChanged
+        if (settings.ecoOn && !s.ecoOn && !ecoToggle) {
             s = s.copy(ecoBack = null)
             toast("Экономия батареи выключена: вы включили ${s.ecoBreak()}")
         }
@@ -451,6 +452,11 @@ class MainActivity : Activity() {
         Store.save(this, s)
         storeStamp = Store.stamp(this)
         askLocalNetwork()
+        // Сроки подписок / «Авто» изменились при открытом окне — перепланировать таймер окна без двойного запуска.
+        if (dueChanged && !paused) {
+            ui.removeCallbacks(dueTick)
+            if (Work.nextDue(s, autos = vpnOn()) != null) ui.post(dueTick)
+        }
         // Только что нажали «Включить», а служба ещё не записала «включено» (Xray стартует) — сказать ей тоже:
         // иначе итог проверки «сразу на лучший» до неё не дошёл бы (критика 02.12, №8).
         val starting = System.currentTimeMillis() - vpnStartAt < 30_000

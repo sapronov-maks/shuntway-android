@@ -150,18 +150,19 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
         addView(vbox {
             background = shape(C.BG, 14, C.BORDER)
             clipToOutline = true
-            addView(act(if (whole) "Весь телефон — уже через него" else "Весь телефон через него",
+            fun item(v: View) {
+                if (childCount > 0) addView(divider())
+                addView(v)
+            }
+            item(act(if (whole) "Весь телефон — уже через него" else "Весь телефон через него",
                 if (whole) "" else "Выход для всего телефона, VPN включится сам", !whole) { useForPhone(p) })
-            addView(divider())
-            addView(act("Одно приложение через него",
+            item(act("Одно приложение через него",
                 if (apps.isEmpty()) "Выбрать приложение — остальные как сейчас"
                 else "Сейчас: " + apps.joinToString(", ") { Apps.label(this@useSheet, it.pkg) }, false) { appChooser(p) })
-            addView(divider())
-            addView(act("Проверить", "Отклик, выходной IP и страна", false) { checkProxies(listOf(p)) })
-            addView(divider())
+            item(act("Проверить", "Отклик, выходной IP и страна", false) { checkProxies(listOf(p)) })
             // Убрать из «Назначенных»: правила приложений и сайтов на него — «по умолчанию» / удаляются (п. 2 отзыва 02.12).
             if (apps.isNotEmpty() || sites.isNotEmpty()) {
-                addView(act("Убрать из правил",
+                item(act("Убрать из правил",
                     listOfNotNull(
                         apps.takeIf { it.isNotEmpty() }?.let { a -> "приложения: " + a.joinToString(", ") { Apps.label(this@useSheet, it.pkg) } + " — станут «Без правила»" },
                         sites.takeIf { it.isNotEmpty() }?.let { "правил сайтов: ${it.size} — удалятся" },
@@ -176,25 +177,28 @@ internal fun MainActivity.useSheet(p: Proxy, added: Boolean = false) {
                         render()
                     }
                 })
-                addView(divider())
             }
-            // Сервер подписки меняет только её обновление (как на ПК); здесь — лишь «Блокировать UDP».
-            if (fromSub) addView(act(
-                if (p.noUdp) "UDP заблокирован — разрешить" else "Блокировать UDP",
-                "Для серверов без UDP или если оператор режет UDP к прокси", false) {
-                save(settings.copy(groups = settings.groups.map { g ->
-                    g.copy(proxies = g.proxies.map { if (it.id == p.id) it.copy(noUdp = !it.noUdp) else it })
-                }))
-                render()
-            })
-            else addView(act("Изменить", "Адрес, логин, UDP, группа", false) { form = { proxyEditView(p) }; render() })
+            // Сервер подписки меняет только её обновление (как на ПК); здесь — лишь «Блокировать UDP» (если сервер возит UDP).
+            if (fromSub) {
+                if (p.kind.udp) item(act(
+                    if (p.noUdp) "UDP заблокирован — разрешить" else "Блокировать UDP",
+                    "Для серверов без UDP или если оператор режет UDP к прокси", false) {
+                    save(settings.copy(groups = settings.groups.map { g ->
+                        g.copy(proxies = g.proxies.map { if (it.id == p.id) it.copy(noUdp = !it.noUdp) else it })
+                    }))
+                    render()
+                })
+            } else item(act("Изменить", "Адрес, логин, UDP, группа", false) { form = { proxyEditView(p) }; render() })
             // Удалить — прямо отсюда, как «Удалить» в меню прокси на ПК (п. 3 отзыва 02.12). Сервер подписки — только
             // если пропал из неё: остальные возвращает обновление.
             if (!fromSub || p.gone) {
-                addView(divider())
-                addView(act("Удалить", if (whole) "Сейчас это общий выход — сначала выберите другой" else
+                val busy = whole && vpnOn()
+                item(act("Удалить", if (busy) "Сейчас это общий выход — сначала выберите другой" else
                     "Правила на него станут «Без правила», правила сайтов на него удалятся", false, danger = true) {
-                    if (whole && vpnOn()) { toast("Это общий выход — сначала выберите другой и «Переключить»"); return@act }
+                    if (settings.mode.viaVpn && settings.vpn == p.id && vpnOn()) {
+                        toast("Это общий выход — сначала выберите другой и «Переключить»")
+                        return@act
+                    }
                     confirm("Удалить «${p.title}»?", "Правила на этот прокси станут «Без правила», правила сайтов на него удалятся.", "Удалить") {
                         save(settings.withoutProxy(p.id)); render()
                     }
@@ -211,7 +215,10 @@ internal fun MainActivity.useForPhone(p: Proxy) {
     draftVpn = null
     // Из «Всё напрямую, кроме…» — в «Всё через VPN, кроме…» (правила сохраняются); иначе режим не трогаем.
     save(settings.copy(mode = if (settings.mode == Mode.SELECTED) Mode.ALL else settings.mode, vpn = p.id))
-    if (!vpnOn()) startVpn() else Usage.add(this, p.id)
+    if (!vpnOn()) startVpn() else {
+        Usage.add(this, p.id)
+        checkActive(onlyUnchecked = true)
+    }
     toast("Весь телефон через ${p.title}")
     open(MainActivity.Tab.HOME)
 }
@@ -263,12 +270,13 @@ internal fun MainActivity.appChooser(p: Proxy) {
     dialog = sheet("Через ${p.title}", list, top = search, tall = true)
 }
 
-/** Выбор группы — списком (без прокрутки вбок) и «Новая группа». */
-internal fun MainActivity.groupChooser(selected: String?, onPick: (String) -> Unit): View = vbox {
+/** Выбор группы — списком (без прокрутки вбок) и «Новая группа» (сохраняется только вместе с прокси). */
+internal fun MainActivity.groupChooser(selected: String?, extra: MutableList<Group>, onPick: (String) -> Unit): View = vbox {
     background = shape(C.BG, 14, C.BORDER)
     clipToOutline = true
     // Разделы подписки — не сюда: их содержимое меняет только обновление подписки.
-    settings.groups.filter { it.sub.isEmpty() }.forEachIndexed { i, g ->
+    val list = settings.groups.filter { it.sub.isEmpty() } + extra.filter { e -> settings.groups.none { it.id == e.id } }
+    list.forEachIndexed { i, g ->
         if (i > 0) addView(divider())
         addView(option(g.name, "прокси: ${g.proxies.size}", false, g.id == selected) { onPick(g.id) })
     }
@@ -283,7 +291,7 @@ internal fun MainActivity.groupChooser(selected: String?, onPick: (String) -> Un
             ask("Новая группа", "", "Создать") { name ->
                 if (name.isNotEmpty()) {
                     val g = Group("g" + Ids.next(), name, emptyList())
-                    save(settings.copy(groups = settings.groups + g), reload = false)
+                    extra += g
                     onPick(g.id)
                 }
             }
@@ -314,6 +322,7 @@ internal fun MainActivity.checkRow(title: String, note: String, on: Boolean, war
 internal fun MainActivity.pasteSheet() {
     var socks = true
     var groupId = settings.groups.firstOrNull { it.sub.isEmpty() }?.id
+    val extraGroups = mutableListOf<Group>()
     val clip = getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
     val input = EditText(this).apply {
         setText(if (Links.parseList(clip).items.isNotEmpty()) clip else "")
@@ -356,8 +365,9 @@ internal fun MainActivity.pasteSheet() {
         }
         groupBox.removeAllViews()
         groupBox.addView(text("В группу", 12f, C.MUTED))
-        groupBox.addView(groupChooser(groupId?.takeIf { id -> settings.groups.any { it.id == id && it.sub.isEmpty() } }
-            ?: settings.groups.firstOrNull { it.sub.isEmpty() }?.id) { id ->
+        val allGroups = settings.groups.filter { it.sub.isEmpty() } + extraGroups
+        groupBox.addView(groupChooser(groupId?.takeIf { id -> allGroups.any { it.id == id } }
+            ?: allGroups.firstOrNull()?.id, extraGroups) { id ->
             groupId = id; refresh()
         })
         add.text = if (r.items.isEmpty()) "Добавить" else "Добавить ${r.items.size}"
@@ -365,22 +375,26 @@ internal fun MainActivity.pasteSheet() {
         add.setOnClickListener {
             if (r.items.isEmpty()) return@setOnClickListener
             var s = settings
-            if (s.groups.none { it.sub.isEmpty() }) s = s.copy(groups = s.groups + Group("g" + Ids.next(), "Мои", emptyList()))
-            val gid = groupId?.takeIf { id -> s.groups.any { it.id == id && it.sub.isEmpty() } } ?: s.groups.first { it.sub.isEmpty() }.id
             // Повторы (тот же тип, адрес, порт, логин) с уже добавленными не добавляются.
             val have = s.proxies.map { key(it.kind) }.toHashSet()
-            var added = 0
-            var lastAdded: Proxy? = null
+            val fresh = mutableListOf<Proxy>()
             for (it in r.items) {
                 val kind = it.resolve(socks)
                 if (!have.add(key(kind))) continue
-                val np = Proxy("p" + Ids.next(), it.name, kind)
-                s = s.withProxy(gid, np)
-                lastAdded = np
-                added++
+                fresh += Proxy("p" + Ids.next(), it.name, kind)
             }
-            save(s, reload = false)
-            proxyGroup = gid
+            val added = fresh.size
+            val lastAdded = fresh.lastOrNull()
+            if (fresh.isNotEmpty()) {
+                extraGroups.firstOrNull { it.id == groupId }?.let { ng ->
+                    if (s.groups.none { it.id == ng.id }) s = s.copy(groups = s.groups + ng)
+                }
+                if (s.groups.none { it.sub.isEmpty() }) s = s.copy(groups = s.groups + Group("g" + Ids.next(), "Мои", emptyList()))
+                val gid = groupId?.takeIf { id -> s.groups.any { it.id == id && it.sub.isEmpty() } } ?: s.groups.first { it.sub.isEmpty() }.id
+                fresh.forEach { np -> s = s.withProxy(gid, np) }
+                save(s)
+                proxyGroup = gid
+            }
             Journal.add(this, false, "Добавлено прокси: $added" + if (added < r.items.size) " (повторов: ${r.items.size - added})" else "")
             dialog?.dismiss()
             render()
@@ -494,6 +508,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
         else -> 1
     }
     var groupId = p?.let { settings.groupOf(it.id)?.id } ?: proxyGroup?.takeIf { id -> settings.groups.any { it.id == id && it.sub.isEmpty() } } ?: settings.groups.firstOrNull { it.sub.isEmpty() }?.id
+    val extraGroups = mutableListOf<Group>()
     val srv = (kind as? ProxyKind.Http)?.server ?: (kind as? ProxyKind.Socks)?.server
     val name = field(p?.name.orEmpty(), "необязательно")
     val addr = field(srv?.address.orEmpty(), "1.2.3.4", mono = true)
@@ -584,7 +599,7 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
                 "браузеры и YouTube сразу идут по TCP. Звонки и игры через этот прокси не работают.", noUdp) { noUdp = !noUdp; fill() })
         body.addView(vbox(8) {
             addView(text("Группа", 12f, C.MUTED))
-            addView(groupChooser(groupId) { id -> groupId = id; fill() })
+            addView(groupChooser(groupId, extraGroups) { id -> groupId = id; fill() })
         })
         body.addView(hbox(10) {
             background = shape(C.SURFACE, 12, C.BORDER)
@@ -634,6 +649,10 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
                 minHeight = dp(50)
                 background = pressable(shape(0, 14, C.DANGER_LINE), 14)
                 setOnClickListener {
+                    if (settings.mode.viaVpn && settings.vpn == p.id && vpnOn()) {
+                        toast("Это общий выход — сначала выберите другой и «Переключить»")
+                        return@setOnClickListener
+                    }
                     confirm("Удалить «${p.title}»?", "Правила на этот прокси станут «Без правила», правила сайтов на него удалятся.", "Удалить") {
                         save(settings.withoutProxy(p.id)); form = null; render()
                     }
@@ -642,6 +661,9 @@ internal fun MainActivity.proxyEditView(p: Proxy?): View {
             addView(primary("Сохранить") {
                 val pr = build() ?: return@primary
                 var s = settings
+                extraGroups.firstOrNull { it.id == groupId }?.let { ng ->
+                    if (s.groups.none { it.id == ng.id }) s = s.copy(groups = s.groups + ng)
+                }
                 if (s.groups.none { it.sub.isEmpty() }) s = s.copy(groups = s.groups + Group("g" + Ids.next(), "Мои", emptyList()))
                 val gid = groupId?.takeIf { id -> s.groups.any { it.id == id && it.sub.isEmpty() } } ?: s.groups.first { it.sub.isEmpty() }.id
                 save(s.withProxy(gid, pr))

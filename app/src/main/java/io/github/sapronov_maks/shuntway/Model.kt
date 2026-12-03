@@ -109,7 +109,7 @@ sealed class ProxyKind {
     }
 
     /** UDP (игры, звонки): HTTP-прокси его не возит — такой UDP блокируется. */
-    val udp: Boolean get() = this !is Http
+    val udp: Boolean get() = this !is Http && (this !is XrayRaw || !protocol.equals("http", ignoreCase = true))
 
     val typeName: String
         get() = when (this) {
@@ -375,16 +375,17 @@ data class Settings(
 ) {
     /*
      * Экономия батареи (решение пользователя 02.12): не отдельный режим, а положение настроек — подписки только
-     * вручную, без проверки после обновления, «Авто» без проверки по расписанию, «во сне», «VPN выключился», журнал
+     * вручную, без проверки после обновления, «Авто» выключено везде, «во сне», «VPN выключился», журнал
      * соединений и поиск новой версии выключены. Включена, пока все они такие: поменяли любую где угодно — выключена.
      */
 
     /** Что мешает экономии (для подсказки «вы включили …»); null — экономия включена. */
     fun ecoBreak(): String? {
         subs.firstOrNull { it.every.how != "manual" }?.let { return "обновление подписки «${it.title}» по сроку" }
-        subs.firstOrNull { it.checkAfter }?.let { return "проверку «Авто» после обновления подписки «${it.title}»" }
-        subs.firstOrNull { it.autoAll && it.autoCfg.check }?.let { return "проверку «Авто» по расписанию у подписки «${it.title}»" }
-        groups.firstOrNull { it.auto && it.autoCfg.check }?.let { return "проверку «Авто» по расписанию у группы «${it.name}»" }
+        subs.firstOrNull { s -> s.checkAfter && (s.autoAll || groups.any { it.sub == s.id && it.auto }) }
+            ?.let { return "проверку «Авто» после обновления подписки «${it.title}»" }
+        subs.firstOrNull { it.autoAll }?.let { return "«Авто» во всех разделах у подписки «${it.title}»" }
+        groups.firstOrNull { it.auto }?.let { return "«Авто» у группы «${it.name}»" }
         return when {
             sleepWork -> "«Проверять и во сне»"
             notifyDown -> "«Сообщать, если VPN выключился сам»"
@@ -396,18 +397,41 @@ data class Settings(
 
     val ecoOn: Boolean get() = ecoBreak() == null
 
-    /** Включить экономию: всё экономное, прежнее — в [ecoBack]. */
-    fun withEco(): Settings {
+    /** Включить экономию: всё экономное, «Авто» выключено (выбранное переведено на текущий сервер), прежнее — в [ecoBack]. */
+    fun withEco(now: Map<String, String>): Settings {
+        var s = this
+        val autoGroups = JSONArray()
+        val moved = JSONArray()
+        for (g in groups) {
+            if (!g.auto) continue
+            autoGroups.put(JSONObject().put("id", g.id).put("check", g.autoCfg.check))
+            val server = now[g.autoId]?.takeIf { sid -> g.proxies.any { it.id == sid && !it.gone } }
+                ?: g.autoCandidates().firstOrNull()?.id
+            if (server != null) {
+                if (s.vpn == g.autoId) moved.put(JSONObject().put("kind", "vpn").put("key", "").put("auto", g.autoId).put("server", server))
+                s.apps.forEach { a ->
+                    if ((a.target as? Target.Via)?.proxyId == g.autoId)
+                        moved.put(JSONObject().put("kind", "app").put("key", a.pkg).put("auto", g.autoId).put("server", server))
+                }
+                s.sites.forEach { r ->
+                    if ((r.target as? Target.Via)?.proxyId == g.autoId)
+                        moved.put(JSONObject().put("kind", "site").put("key", r.pattern).put("auto", g.autoId).put("server", server))
+                }
+            }
+            s = s.moveExit(g.autoId, server)
+        }
         val back = JSONObject()
             .put("subs", JSONObject().apply {
                 subs.forEach { put(it.id, JSONObject().put("how", it.every.how).put("hours", it.every.hours)
-                    .put("check_after", it.checkAfter).put("auto_check", it.autoCfg.check)) }
+                    .put("check_after", it.checkAfter).put("auto_check", it.autoCfg.check).put("auto_all", it.autoAll)) }
             })
-            .put("groups", JSONArray().apply { groups.filter { it.autoCfg.check }.forEach { put(it.id) } })
+            .put("groups", JSONArray().apply { groups.filter { it.auto && it.autoCfg.check }.forEach { put(it.id) } })
+            .put("auto_groups", autoGroups)
+            .put("moved", moved)
             .put("sleep_work", sleepWork).put("notify_down", notifyDown).put("conn_log", connLog).put("update_check", updateCheck)
-        return copy(
-            subs = subs.map { it.copy(every = Every("manual"), checkAfter = false, autoCfg = it.autoCfg.copy(check = false)) },
-            groups = groups.map { it.copy(autoCfg = it.autoCfg.copy(check = false)) },
+        return s.copy(
+            subs = s.subs.map { it.copy(every = Every("manual"), checkAfter = false, autoAll = false, autoCfg = it.autoCfg.copy(check = false)) },
+            groups = s.groups.map { it.copy(auto = false, autoCfg = it.autoCfg.copy(check = false)) },
             sleepWork = false, notifyDown = false, connLog = false, updateCheck = false,
             ecoBack = back.toString(),
         )
@@ -421,21 +445,65 @@ data class Settings(
         val b = ecoBack?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
         val bs = b.optJSONObject("subs") ?: JSONObject()
         val checked = b.optJSONArray("groups").let { a -> (0 until (a?.length() ?: 0)).map { a!!.optString(it) }.toSet() }
+        val autoGroups = buildMap {
+            val a = b.optJSONArray("auto_groups") ?: return@buildMap
+            for (i in 0 until a.length()) {
+                val o = a.optJSONObject(i) ?: continue
+                val id = o.optString("id")
+                if (id.isNotEmpty()) put(id, o.optBoolean("check"))
+            }
+        }
         var s = copy(
             subs = subs.map { sub ->
                 val o = bs.optJSONObject(sub.id)
                 if (o == null) sub.copy(every = Every(), checkAfter = true)
-                else sub.copy(every = Every(o.optString("how", "provider").ifEmpty { "provider" }, o.optInt("hours")),
-                    checkAfter = o.optBoolean("check_after", true), autoCfg = sub.autoCfg.copy(check = o.optBoolean("auto_check")))
+                else sub.copy(
+                    every = Every(o.optString("how", "provider").ifEmpty { "provider" }, o.optInt("hours")),
+                    checkAfter = o.optBoolean("check_after", true),
+                    autoAll = o.optBoolean("auto_all", sub.autoAll),
+                    autoCfg = sub.autoCfg.copy(check = o.optBoolean("auto_check")),
+                )
             },
-            groups = groups.map { if (it.id in checked) it.copy(autoCfg = it.autoCfg.copy(check = true)) else it },
+            groups = groups.map { g ->
+                when {
+                    g.id in autoGroups -> g.copy(auto = true, autoCfg = g.autoCfg.copy(check = autoGroups[g.id] == true))
+                    g.auto && g.id in checked -> g.copy(autoCfg = g.autoCfg.copy(check = true))
+                    else -> g
+                }
+            },
             sleepWork = b.optBoolean("sleep_work", false),
             notifyDown = b.optBoolean("notify_down", true),
             connLog = b.optBoolean("conn_log", false),
             updateCheck = b.optBoolean("update_check", true),
             ecoBack = null,
         )
+        b.optJSONArray("moved")?.let { a ->
+            for (i in 0 until a.length()) {
+                val m = a.optJSONObject(i) ?: continue
+                val auto = m.optString("auto")
+                val server = m.optString("server")
+                if (auto.isEmpty() || server.isEmpty() || s.autoGroup(auto) == null) continue
+                val key = m.optString("key")
+                s = when (m.optString("kind")) {
+                    "vpn" -> if (s.vpn == server) s.copy(vpn = auto) else s
+                    "app" -> if (key.isEmpty()) s else s.copy(apps = s.apps.map { r ->
+                        if (r.pkg == key && r.target == Target.Via(server)) r.copy(target = Target.Via(auto)) else r
+                    })
+                    "site" -> if (key.isEmpty()) s else s.copy(sites = s.sites.map { r ->
+                        if (r.pattern == key && r.target == Target.Via(server)) r.copy(target = Target.Via(auto)) else r
+                    })
+                    else -> s
+                }
+            }
+        }
         s.subs.filter { it.autoAll }.forEach { s = s.withSubAuto(it.id) }
+        // Причина экономии могла пропасть (удалили подписку или группу) — вернуть значения по умолчанию, чтобы
+        // выключение экономии всегда снимало галочку.
+        if (s.ecoOn) s = s.copy(
+            subs = s.subs.map { it.copy(every = Every(), checkAfter = true) },
+            notifyDown = true,
+            updateCheck = true,
+        )
         return s
     }
 
