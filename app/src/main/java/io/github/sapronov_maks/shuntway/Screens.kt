@@ -420,11 +420,11 @@ internal fun MainActivity.setUpdateStatus(msg: String) {
     line.text = if (pending && msg.startsWith("Доступна версия")) lastCheckText() else msg
 }
 
-/** Что «Настройки» показывают о службе VPN: Xray (запущен / нет / ещё не известно), «Постоянный VPN» и блокировка без VPN. */
+/** Что «Настройки» показывают о службе VPN: Xray (запущен / нет / ещё не известно) и «Постоянный VPN». */
 internal fun MainActivity.settingsStateSig(): String =
     control.state().let { st ->
         "${vpnOn()}|${st?.let { if (it.has("xray")) it.optBoolean("xray") else null }}|${AlwaysOn.known(this)}|" +
-            "${st?.optBoolean("always_on")}|${st?.optBoolean("lockdown")}"
+            "${st?.optBoolean("always_on")}"
     }
 
 /** «?» у экономии батареи: что перестанет работать само и что работает как обычно. */
@@ -479,7 +479,7 @@ private fun MainActivity.openNotifySettings() {
 internal fun MainActivity.settingsView(): View = page {
     addView(title("Настройки"))
     val st = control.state()
-    if (st != null && st.has("always_on")) AlwaysOn.set(this@settingsView, st.optBoolean("always_on"), st.optBoolean("lockdown"))
+    if (st != null && st.has("always_on")) AlwaysOn.set(this@settingsView, st.optBoolean("always_on"))
     settingsSig = settingsStateSig()
     // VPN включён, а связи со службой ещё нет — не «не запущен», а «узнаю…» (В6: Xray работал, а написано «не запущен»).
     val xray: Boolean? = when {
@@ -535,20 +535,12 @@ internal fun MainActivity.settingsView(): View = page {
                     })
                 })
                 addView(text(when (always) {
-                    true -> "Android включает VPN сам, и после перезагрузки телефона."
-                    else -> "С ним Android включает VPN сам, и после перезагрузки. Нажмите → ⚙ у Shuntway → «Постоянный VPN»."
+                    true -> "Android включает VPN сам — после обновления и перезагрузки."
+                    else -> "С ним VPN включается сам после обновления и перезагрузки. Нажмите → ⚙ у Shuntway → «Постоянный VPN»."
                 }, 12f, C.MUTED))
             }, lp(0, WRAP_CONTENT, 1f))
             addView(icon(R.drawable.ic_external, 0xFF6E747C.toInt(), 18))
         })
-        addView(divider())
-        // Меняет только Android (приложению эту настройку менять нельзя): отметка — как там сейчас, нажатие — туда.
-        addView(checkRow("Блокировать соединения без VPN",
-            if (always != true) "Настройка Android, включается после «Постоянного VPN». С ней, если VPN выключится, " +
-                "напрямую не уйдёт ничего — но и интернета не будет, пока не включите. Нажмите → ⚙ у Shuntway."
-            else "Настройка Android. VPN выключился — напрямую не уйдёт ничего, но и интернета не будет, пока не " +
-                "включите. Happ при ней не включится. Нажмите → ⚙ у Shuntway.",
-            always == true && AlwaysOn.lockdown(this@settingsView), warnOn = false) { openVpnSettings() }.apply { pad(14, 10) })
         addView(divider())
         addView(checkRow("Сообщать, если VPN выключился сам",
             "Если Android закроет VPN (сам он его не включит), придёт уведомление — нажатие включит снова. Смотрит раз в " +

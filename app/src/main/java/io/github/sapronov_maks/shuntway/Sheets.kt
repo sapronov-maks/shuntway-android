@@ -95,7 +95,7 @@ internal fun MainActivity.exitPicker(title: String, current: Target?, withDefaul
     }
 
     val top = if (!many && s.groups.size < 2) null else vbox(10) {
-        if (many) addView(searchField("", "Поиск: имя, адрес, IP, страна", bg = C.BG) { query = it; fill() })
+        if (many) addView(searchField("", "Имя, адрес, IP, страна", bg = C.BG) { query = it; fill() })
         if (s.groups.size > 1) {
             val chips = hbox(8)
             fun chipsFill() {

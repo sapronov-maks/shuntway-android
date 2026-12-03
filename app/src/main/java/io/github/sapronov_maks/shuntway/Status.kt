@@ -51,6 +51,19 @@ object Status {
         runCatching { File(ctx.filesDir, "want_known").let { if (!it.exists()) it.writeText("1") } }
     }
 
+    /**
+     * Приложение обновили, а этот запуск после обновления ещё не разобран (один раз на установку): true — разобрать
+     * сейчас. Свежая установка — false. Отметка — время установки из Android, в файле `seen_update`.
+     */
+    fun justUpdated(ctx: Context): Boolean = runCatching {
+        val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+        val f = File(ctx.filesDir, "seen_update")
+        val t = pi.lastUpdateTime.toString()
+        if (f.exists() && f.readText() == t) return false
+        f.writeText(t)
+        pi.firstInstallTime != pi.lastUpdateTime
+    }.getOrDefault(false)
+
     /** Под кнопкой, когда служба VPN погибла сама (её закрыл Android), а пользователь VPN не выключал. */
     const val DOWN = "VPN выключился сам: Android закрыл его. Нажмите «Включить»"
     const val DOWN_LOG = "VPN остановлен системой (служба закрыта Android)"
@@ -68,7 +81,9 @@ object Status {
         if (info.state == State.ON && !vpnAlive(ctx, pid)) {
             val text = if (wanted(ctx)) DOWN else ""
             write(ctx, State.OFF, text)
-            Journal.add(ctx, true, DOWN_LOG + downReason(ctx))
+            // Закрыло обновление приложения — не тревога: VPN включат снова (приёмник или окно), запишут это сами.
+            if (lastExit(ctx)?.reason != android.app.ApplicationExitInfo.REASON_PACKAGE_UPDATED)
+                Journal.add(ctx, true, DOWN_LOG + downReason(ctx))
             return Info(State.OFF, text)
         }
         return info
@@ -94,9 +109,7 @@ object Status {
      * Пусто — не узнать.
      */
     fun downReason(ctx: Context): String = runCatching {
-        val am = ctx.getSystemService(ActivityManager::class.java) ?: return ""
-        val e = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 10)
-            .firstOrNull { it.processName == ctx.packageName + ":vpn" } ?: return ""
+        val e = lastExit(ctx) ?: return ""
         val why = when (e.reason) {
             android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "нехватка памяти"
             android.app.ApplicationExitInfo.REASON_CRASH -> "сбой приложения"
@@ -112,4 +125,10 @@ object Status {
         val desc = e.description?.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty()
         " — $why$desc"
     }.getOrDefault("")
+
+    /** Последнее закрытие процесса `:vpn` по сведениям Android (11+); null — не узнать. */
+    private fun lastExit(ctx: Context): android.app.ApplicationExitInfo? = runCatching {
+        ctx.getSystemService(ActivityManager::class.java)?.getHistoricalProcessExitReasons(ctx.packageName, 0, 10)
+            ?.firstOrNull { it.processName == ctx.packageName + ":vpn" }
+    }.getOrNull()
 }

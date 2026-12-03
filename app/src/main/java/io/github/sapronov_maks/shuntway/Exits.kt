@@ -246,7 +246,7 @@ internal fun MainActivity.homePinned(): View {
     val s = settings
     val pend = hasDraft()
     val state = control.state()
-    if (state != null && state.has("always_on")) AlwaysOn.set(this, state.optBoolean("always_on"), state.optBoolean("lockdown"))
+    if (state != null && state.has("always_on")) AlwaysOn.set(this, state.optBoolean("always_on"))
     val failing = state?.optJSONArray("failing")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
     val autosDown = state?.optJSONArray("autos_down")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
     autoNow = state?.optJSONObject("autos")?.let { o -> o.keys().asSequence().associateWith { o.optString(it) } } ?: emptyMap()
@@ -289,8 +289,8 @@ private fun MainActivity.homeBody(on: Boolean, s: Settings): View {
             background = pressable(shape(C.WARN_BG, 12, C.WARN_LINE), 12)
             pad(12, 0, 4, 0)
             minimumHeight = dp(44)
-            contentDescription = "«Постоянный VPN» выключен. Открыть настройку Android"
-            addView(text("«Постоянный VPN» выключен", 13f, C.WARN, bold = true, lines = 1), lp(0, WRAP_CONTENT, 1f))
+            contentDescription = "Включите «Постоянный VPN» — тогда VPN включится сам после обновления. Открыть настройку Android"
+            addView(text("Включите «Постоянный VPN»", 13f, C.WARN, bold = true, lines = 1), lp(0, WRAP_CONTENT, 1f))
             addView(icon(R.drawable.ic_external, C.WARN, 16))
             addView(text("Скрыть", 13f, C.WARN_SOFT, bold = true).apply {
                 gravity = Gravity.CENTER
@@ -315,7 +315,7 @@ private fun MainActivity.homeBody(on: Boolean, s: Settings): View {
             plaque?.visibility = if (on2) View.GONE else View.VISIBLE
         }
         addView(hbox(6) {
-            val field = searchField(homeQuery, "Поиск: имя, IP, страна", onFocus = { searching(it) }) {
+            val field = searchField(homeQuery, "Имя, IP, страна", onFocus = { searching(it) }) {
                 if (it != homeQuery) { homeQuery = it; exitRows(listBox, on) }
             }
             addView(field, lp(0, dp(44), 1f))
@@ -1088,12 +1088,15 @@ private fun MainActivity.autoLine(g: Group): String {
  */
 private fun MainActivity.autoRow(g: Group, on: Boolean, use: List<Use>?, outside: Boolean = false, pm: PickMode? = null): View {
     val s = settings
-    val live = on && use != null
+    // Раздел пропал из подписки — через это «Авто» блок (E5 03.12: в «Назначенных» было зелёное «● через него»).
+    val gone = s.isGone(g.autoId)
+    val live = on && use != null && !gone
     val general = use == null && s.vpn == g.autoId
     val isNext = pm == null && hasDraft() && draftVpnNow == g.autoId && s.vpn != g.autoId
     val title = if (outside || g.autoName.isNotEmpty()) g.autoTitle else "Авто — лучший из группы"
-    val line = text(autoStatus(g, general, outside), 12f, C.MUTED, lines = 1)
-    if (pm == null) autoRefs.getOrPut(g.id) { mutableListOf() } += line to outside
+    val line = if (gone) text("нет в подписке — выберите другой", 12f, C.WARN, lines = 1)
+        else text(autoStatus(g, general, outside), 12f, C.MUTED, lines = 1)
+    if (pm == null && !gone) autoRefs.getOrPut(g.id) { mutableListOf() } += line to outside
     return hbox(0) {
         setBackgroundColor(if (isNext) NEXT_BG else 0)
         if (pm == null) rowBoxes.getOrPut(g.autoId) { mutableListOf() } += this
@@ -1114,7 +1117,7 @@ private fun MainActivity.autoRow(g: Group, on: Boolean, use: List<Use>?, outside
             addView(vbox(3) {
                 addView(text(title, 15f, bold = true, lines = 1))
                 addView(line)
-                if (use != null) addView(useLine(use, live))
+                if (use != null) addView(if (gone && on) text("блок: " + useText(use), 12f, C.WARN, lines = 1) else useLine(use, live))
             }, lp(0, WRAP_CONTENT, 1f))
             contentDescription = "${g.autoTitle}: лучший из группы «${g.name}», ${line.text}"
             if (pm != null) setOnClickListener { pm.pick(g.autoId) }

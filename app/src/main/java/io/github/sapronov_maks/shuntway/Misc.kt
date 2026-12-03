@@ -211,16 +211,14 @@ object Usage {
 }
 
 /**
- * «Постоянный VPN» и «Блокировать без VPN»: Android сообщает их только самой службе VPN, поэтому окно запоминает
+ * «Постоянный VPN»: Android сообщает его только самой службе VPN, поэтому окно запоминает
  * последнее, что та сказала, — чтобы показать и при выключенном VPN.
  */
 object AlwaysOn {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("ui", Context.MODE_PRIVATE)
     /** null — ещё не известно (VPN ни разу не был включён после установки). */
     fun known(ctx: Context): Boolean? = prefs(ctx).let { if (it.contains("always_on")) it.getBoolean("always_on", false) else null }
-    fun lockdown(ctx: Context): Boolean = prefs(ctx).getBoolean("lockdown", false)
-    fun set(ctx: Context, on: Boolean, lockdown: Boolean) =
-        prefs(ctx).edit().putBoolean("always_on", on).putBoolean("lockdown", lockdown).apply()
+    fun set(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("always_on", on).remove("lockdown").apply()
     /** Строку «Постоянный VPN выключен» на «Выходах» скрыли («Скрыть») — дальше только в «Настройках». */
     fun hintHidden(ctx: Context): Boolean = prefs(ctx).getBoolean("always_hint_hidden", false)
     fun hideHint(ctx: Context) = prefs(ctx).edit().putBoolean("always_hint_hidden", true).apply()

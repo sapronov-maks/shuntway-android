@@ -230,7 +230,6 @@ fun Context.field(value: String, hint: String = "", mono: Boolean = false, passw
     setHintTextColor(C.FAINT)
     setTextColor(C.TEXT)
     textSize = if (mono) 14f else 15f
-    typeface = if (mono) Typeface.MONOSPACE else Typeface.DEFAULT
     background = shape(C.SURFACE, 10, C.SEG_ON)
     setPadding(dp(12), 0, dp(12), 0)
     isSingleLine = true
@@ -239,6 +238,8 @@ fun Context.field(value: String, hint: String = "", mono: Boolean = false, passw
         number -> InputType.TYPE_CLASS_NUMBER
         else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
     }
+    // После inputType: «видимый пароль» сам ставит моноширинный шрифт — и подсказка поиска была моноширинной.
+    typeface = if (mono) Typeface.MONOSPACE else Typeface.DEFAULT
     // После однострочного режима: он задаёт высоту в строках и сбрасывает минимальную высоту.
     minHeight = dp(46)
     gravity = Gravity.CENTER_VERTICAL

@@ -189,6 +189,12 @@ class MainActivity : Activity() {
             storeStamp = Store.stamp(this)
         }
         checkDown()
+        // Первое открытие после обновления (03.12): HyperOS без «Автозапуска» не пропустил сигнал «приложение
+        // обновлено» — VPN был включён до установки, а сейчас нет. Прежнее состояние: включить. Был выключен — нет.
+        if (Status.justUpdated(this) && Status.wanted(this) && !vpnOn() && VpnService.prepare(this) == null) {
+            Journal.add(this, false, "Приложение обновлено — VPN включён снова (при открытии)")
+            startVpn()
+        }
         render()
         if (intent?.action == ACTION_TURN_ON) {
             intent = Intent(this, MainActivity::class.java)

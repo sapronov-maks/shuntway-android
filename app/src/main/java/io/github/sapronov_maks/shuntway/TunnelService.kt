@@ -459,7 +459,6 @@ class TunnelService : VpnService() {
             o.put("autos_down", down)
             // «Постоянный VPN» узнаётся только изнутри службы VPN.
             o.put("always_on", isAlwaysOn)
-            o.put("lockdown", isLockdownEnabled)
         }
         return o
     }
@@ -646,11 +645,15 @@ class TunnelService : VpnService() {
 /**
  * Приложение обновилось (В3 отзыва 02.12): Android закрывает при установке все его процессы, и VPN тоже, а сам его
  * не поднимает. Был включён — включаем снова (сразу после установки Android это разрешает). Выключил пользователь —
- * файл состояния «выключено», ничего не делаем.
+ * файл состояния «выключено», ничего не делаем. HyperOS без «Автозапуска» этот сигнал не пропускает (03.12) — тогда
+ * VPN включает окно при первом открытии после обновления (MainActivity.onResume).
  */
 class ReplacedReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(ctx: android.content.Context, intent: Intent) {
         if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        // Кто первый — приёмник или окно (окно открыли сразу после установки, «Открыть» у установщика), — тот и
+        // включает; второй ничего не делает (проверка 03.12: было две записи и два запуска).
+        if (!Status.justUpdated(ctx)) return
         if (!Status.wanted(ctx) || VpnService.prepare(ctx) != null) return
         Journal.add(ctx, false, "Приложение обновлено — VPN включён снова")
         runCatching { TunnelService.start(ctx) }

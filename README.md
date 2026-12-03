@@ -29,7 +29,7 @@ The interface is in Russian.
   exits in use in its sections can be checked (only those, not every server). A group is checked with one temporary
   Xray.
 - **Groups collapse** with a tap on the header; big groups start collapsed. **Often used**: the top 3 exits of the
-  last 30 days are shown above the list in the "All via VPN…" modes.
+  last 30 days are shown above the list.
 - **Auto — the best of a group** (group menu ⋯ → Auto-select; a subscription has "Auto in all sections"). The
   VPN starts at once on the best server by the previous check; a check runs alongside, and Auto moves to the best by
   it. If a server fails 3 times in a row, one control check goes through it: no answer — the next server at once;
@@ -43,7 +43,7 @@ The interface is in Russian.
 - **Stays on**: the app never turns the VPN off by itself. Changing the mode, proxies or rules switches traffic
   without dropping the VPN. Turn on Android's **Always-on VPN** (Settings → Leak protection shows whether it is
   on and opens the right screen): Android then starts the VPN by itself after a reboot and after an app update.
-  The same section has Android's "Block connections without VPN" and **"Tell me if the VPN turned off by itself"**:
+  The same section has **"Tell me if the VPN turned off by itself"**:
   if Android closes the VPN, a notification comes; tapping it turns the VPN back on.
 - **VLESS** goes through Xray, which runs only while some rule needs it. Reality and XHTTP links (with the
   `extra` parameter) are pasted as is.
