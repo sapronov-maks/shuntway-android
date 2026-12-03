@@ -13,7 +13,8 @@ The interface is in Russian.
 - **Three modes**, as in the Windows version: **All via VPN** (the whole phone through the exit, no rules),
   **All via VPN except…** (apps and sites from Rules go their own way), **All direct except…** (only apps and sites
   from Rules go through the VPN).
-- **Apps**: an exit per app (default, direct, block or a proxy).
+- **Apps**: an exit per app (default, direct, block or a proxy). An app clone (second space, work profile) goes
+  the same way as the original.
 - **Sites**: a domain (with subdomains), an IP address or a subnet goes through its own exit. A site rule wins over
   an app rule.
 - **Exits** (the main screen, like Exits on Windows): the mode and the On button at the top, the proxy list below

@@ -67,7 +67,10 @@ object Router {
                 InetSocketAddress(InetAddress.getByAddress(dst), dstPort),
             ) ?: Process.INVALID_UID
         }.getOrDefault(Process.INVALID_UID)
-        val id = if (site != -2) site else t.byUid[uid] ?: t.fallback
+        // Клон приложения (второе пространство, рабочий профиль) — другой пользователь, другой uid; Android пускает
+        // его в VPN вместе с оригиналом, правило — тоже оригинала (uid по модулю 100 000 — номер приложения без пользователя).
+        val id = if (site != -2) site
+            else t.byUid[uid] ?: (if (uid >= 0) t.byUid[uid % 100_000] else null) ?: t.fallback
         if (watching) record(proto, uid, dst, dstPort, host, id, site != -2)
         return id
     }
