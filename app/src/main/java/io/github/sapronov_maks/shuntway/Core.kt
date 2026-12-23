@@ -148,11 +148,13 @@ object Core {
 
     /** Выход: сервер подписки — как есть (с нашим тегом); VLESS — как `vless_outbound` в Windows-версии. */
     private fun outbound(tag: String, k: ProxyKind): JSONObject {
-        if (k is ProxyKind.XrayRaw) return JSONObject(k.outbound).put("tag", tag)
+        if (k is ProxyKind.XrayRaw) return JSONObject(k.outbound).also { flattenSettings(it); nativeMultiplex(it) }.put("tag", tag)
         val v = (k as ProxyKind.VlessKind).v
         val network = v.network.ifEmpty { "tcp" }.let { if (it == "raw") "tcp" else it }
-        val user = JSONObject().put("id", v.id).put("encryption", v.encryption.ifEmpty { "none" })
-        if (v.flow.isNotEmpty()) user.put("flow", v.flow)
+        // Сервер — прямо в `settings`: запись через `vnext` Xray 26.12.22 не принимает.
+        val settings = JSONObject().put("address", v.address).put("port", v.port)
+            .put("id", v.id).put("encryption", v.encryption.ifEmpty { "none" })
+        if (v.flow.isNotEmpty()) settings.put("flow", v.flow)
         val stream = JSONObject().put("network", network).put("security", v.security.ifEmpty { "none" })
         when (v.security) {
             "reality" -> stream.put("realitySettings", JSONObject().put("serverName", v.sni)
@@ -188,9 +190,48 @@ object Core {
         return JSONObject().apply {
             put("tag", tag)
             put("protocol", "vless")
-            put("settings", JSONObject().put("vnext", JSONArray().put(JSONObject().put("address", v.address)
-                .put("port", v.port).put("users", JSONArray().put(user)))))
+            put("settings", settings)
             put("streamSettings", stream)
         }
+    }
+
+    /**
+     * Прежняя запись сервера (`settings.vnext[0].users[0]`, `settings.servers[0]`) → нынешняя, прямо в `settings`
+     * (как `flatten_settings` в Windows-версии): Xray 26.12.22 прежнюю не принимает, а подписки присылают обе.
+     * Серверов или пользователей не ровно один — не трогаем: Xray сам назовёт ошибку.
+     */
+    private fun flattenSettings(o: JSONObject) {
+        val settings = o.optJSONObject("settings") ?: return
+        for (key in listOf("vnext", "servers")) {
+            val server = settings.optJSONArray(key)?.takeIf { it.length() == 1 }?.optJSONObject(0) ?: continue
+            var user: JSONObject? = null
+            if (!server.isNull("users")) {
+                val users = server.optJSONArray("users") ?: continue
+                if (users.length() > 1) continue
+                if (users.length() == 1) user = users.optJSONObject(0) ?: continue
+            }
+            settings.remove(key)
+            for (k in server.keys()) if (k != "users") settings.put(k, server.get(k))
+            user?.let { u -> for (k in u.keys()) settings.put(k, u.get(k)) }
+        }
+    }
+
+    /**
+     * `mux` из подписки → `settings.multiplex` (как `native_multiplex` в Windows-версии): Xray 26.12.22 прежний `mux`
+     * молча пропускает. Только VLESS и VMess; с Vision (`flow`) не переводим.
+     */
+    private fun nativeMultiplex(o: JSONObject) {
+        if (o.optString("protocol") !in setOf("vless", "vmess")) return
+        val mux = o.optJSONObject("mux")?.takeIf { it.optBoolean("enabled") } ?: return
+        val settings = o.optJSONObject("settings") ?: return
+        if (settings.has("multiplex") || (!settings.isNull("flow") && settings.optString("flow").isNotEmpty())) return
+        // Прежний `concurrency`: 0 или нет — 8, меньше нуля — TCP без Mux.
+        val tcp = mux.optInt("concurrency").let { if (it == 0) 8 else it.coerceIn(0, 128) }
+        val udp = mux.optInt("xudpConcurrency").coerceIn(0, 1024)
+        if (tcp == 0 && udp == 0) return
+        val m = JSONObject().put("maxInnerConns", tcp).put("xudpMaxInnerConns", udp)
+        val mode = if (mux.isNull("xudpProxyUDP443")) "" else mux.optString("xudpProxyUDP443")
+        if (mode.isNotEmpty()) m.put("xudpProxyUDP443", mode)
+        settings.put("multiplex", m)
     }
 }

@@ -76,8 +76,8 @@
 ## Xray (VLESS и т.п.)
 
 Не в git (60 МБ): `app/libs/libv2ray.aar` — [2dust/AndroidLibXrayLite](https://github.com/2dust/AndroidLibXrayLite)
-v26.11.26 (Xray-core 26.11.9). Скачать:
-`gh release download v26.11.26 -R 2dust/AndroidLibXrayLite -p libv2ray.aar -p libv2ray-sources.jar -D app/libs`.
+v26.12.22 (Xray-core 26.12.22). Скачать:
+`gh release download v26.12.22 -R 2dust/AndroidLibXrayLite -p libv2ray.aar -p libv2ray-sources.jar -D app/libs`.
 Запуск без своего перехвата (`startLoop(config, 0)`), входы SOCKS5 на 127.0.0.1 с логином — `app/.../Core.kt`.
 
 ## Грабли (29.11)

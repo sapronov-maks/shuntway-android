@@ -11,7 +11,7 @@ val signProps = Properties().apply {
 }
 
 // Версия: файл выпуска Shuntway-<версия>-<архитектура>.apk; versionCode — как Updater.versionKey (1.2.3 → 1002003).
-val appVersion = "0.10.6"
+val appVersion = "0.10.7"
 val appVersionCode = appVersion.split('.').map { it.toInt() }.let { p -> (p + listOf(0, 0, 0)).let { it[0] * 1_000_000 + it[1] * 1_000 + it[2] } }
 
 // Без AndroidX и прочих библиотек: интерфейс на встроенных элементах Android — меньше памяти (SPEC).
@@ -28,7 +28,7 @@ android {
         targetSdk = 37
         versionCode = appVersionCode
         versionName = appVersion
-        buildConfigField("String", "XRAY_VERSION", "\"Xray 26.11 (lib 26.11.26)\"")
+        buildConfigField("String", "XRAY_VERSION", "\"Xray 26.12.22 (lib 26.12.22)\"")
 
         // Архитектуры (телефон — arm64, эмулятор — x86_64) — в splits ниже.
         externalNativeBuild {
@@ -92,6 +92,6 @@ android {
 }
 
 dependencies {
-    // Xray для VLESS и т.п.: 2dust/AndroidLibXrayLite v26.11.26 (Xray-core 26.11.x), файл в app/libs.
+    // Xray для VLESS и т.п.: 2dust/AndroidLibXrayLite v26.12.22 (Xray-core 26.12.22), файл в app/libs.
     implementation(files("libs/libv2ray.aar"))
 }
